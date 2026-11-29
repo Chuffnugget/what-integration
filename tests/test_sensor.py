@@ -13,12 +13,15 @@ def sensor(monkeypatch):
             self.coordinator = coordinator
     class Sensor:
         pass
+    class RestoreSensor(Sensor):
+        pass
     classes = types.SimpleNamespace(**{name: name.lower() for name in (
         "TEMPERATURE", "VOLTAGE", "CURRENT", "POWER", "FREQUENCY", "DATA_SIZE",
         "DATA_RATE", "DURATION", "TIMESTAMP", "ENUM", "SIGNAL_STRENGTH", "DISTANCE")})
     for name, values in {
         "homeassistant": {}, "homeassistant.components": {},
-        "homeassistant.components.sensor": {"SensorDeviceClass": classes, "SensorEntity": Sensor, "SensorStateClass": str},
+        "homeassistant.components.sensor": {"SensorDeviceClass": classes, "SensorEntity": Sensor,
+                                            "RestoreSensor": RestoreSensor, "SensorStateClass": str},
         "homeassistant.const": {"EntityCategory": types.SimpleNamespace(DIAGNOSTIC="diagnostic")},
         "homeassistant.core": {"callback": lambda fn: fn},
         "what_under_test.entity": {"WhatEntity": Base},

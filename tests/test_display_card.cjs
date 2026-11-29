@@ -6,6 +6,32 @@ const page=await browser.newPage({viewport:{width:1120,height:1100}}),errors=[];
 const source=fs.readFileSync(path.join(__dirname,'../custom_components/what/frontend/display-layout-card.js'),'utf8');
 await page.route('https://fixture.test/**',route=>route.fulfill({contentType:new URL(route.request().url()).pathname.endsWith('.js')?'text/javascript':'text/html',body:new URL(route.request().url()).pathname.endsWith('.js')?source:'<html><body style="background:#101723;margin:24px"><what-display-layout-card style="display:block;max-width:980px;margin:auto"></what-display-layout-card><script type="module" src="/card.js"></script></body></html>'}));
 await page.goto('https://fixture.test/');await page.waitForFunction(()=>customElements.get('what-display-layout-card'));
+await page.evaluate(() => {
+  window.editor = customElements.get('what-display-layout-card').getConfigElement();
+  document.body.append(editor);
+  editor.setConfig({type: 'custom:what-display-layout-card'});
+  const id = 'sensor.display';
+  window.editorHass = {states: {[id]: {entity_id: id, attributes: {friendly_name: 'Desk', monitors: []}}}};
+  editor.hass = editorHass;
+  editor.addEventListener('config-changed', event => { window.editorConfig = event.detail.config; });
+});
+const editorSelect = page.locator('what-display-layout-editor select');
+assert.equal(await editorSelect.inputValue(), '');
+await editorSelect.selectOption('sensor.display');
+assert.equal(await page.evaluate(() => editorConfig.entity), 'sensor.display');
+await editorSelect.focus();
+assert.ok(await page.evaluate(() => {
+  const select = editor.shadowRoot.activeElement;
+  const option = select.selectedOptions[0];
+  editor.hass = {states: {...editorHass.states, 'light.desk': {entity_id: 'light.desk', attributes: {}}}};
+  return editor.shadowRoot.activeElement === select && select.selectedOptions[0] === option;
+}));
+await page.evaluate(() => {
+  editorHass.states['sensor.display'].attributes.friendly_name = 'Renamed desk';
+  editor.hass = editorHass;
+});
+assert.equal(await editorSelect.locator('option:checked').innerText(), 'Renamed desk');
+await page.evaluate(() => editor.remove());
 await page.evaluate(()=>{
  const A='a'.repeat(24),B='b'.repeat(24),C='c'.repeat(24);const monitor=(id,x,w,h)=>({id,name:id===A?'Main display':id===B?'Side display':'Projector',connected:true,enabled:id!==C,primary:id===A,group:id,x,y:0,width:w,height:h,rotation:1,refresh:60,modes:[{width:w,height:h,refresh:60},{width:w,height:h,refresh:120}]});
  window.fixtureMonitors=[monitor(A,0,1920,1080),monitor(B,1920,1920,1080),monitor(C,0,1920,1080)];window.calls=[];

@@ -18,6 +18,7 @@ from yarl import URL
 from .desktop_catalog import ADVANCED, CONTROL, CONTROL_ALL_LIGHTS, PRESETS, DesktopCatalog, access_mode, current_id, view_all
 from .desktop_controls import DesktopError, validate_fields
 from .desktop_details import detail, group_members
+from . import desktop_templates
 
 _LOGGER = logging.getLogger(__name__)
 REQUEST_ID = re.compile(r"[a-f0-9]{32}")
@@ -34,6 +35,7 @@ class DesktopBridge:
         self.cancelable = {}
         self.bindings = []
         self.watched_bindings = {}
+        self.template_registry_ids = set()
         self.unlisten = None
         self.registry_unlisten = None
         self.timer = None
@@ -52,7 +54,7 @@ class DesktopBridge:
         self._script_listeners = []
 
     async def start(self):
-        ready = {"type": "desktop_ready"}
+        ready = {"type": "desktop_ready", "widget_templates": True}
         try:
             options = self.catalog.entry.options
             mode = access_mode(options)
@@ -85,6 +87,7 @@ class DesktopBridge:
         return task
 
     async def _send(self, message, *, revision=None, group_binding=None):
+        queued_templates = self.send_lock.locked() and any("template_id" in row for row in message.get("rows", ()))
         async with self.send_lock:
             if self.closed:
                 return
@@ -100,6 +103,14 @@ class DesktopBridge:
                     message["data"] = group_members(self.catalog, group_binding)
                 except DesktopError as err:
                     message = {"type": "desktop_result", "id": message["id"], "ok": False, "message": str(err)}
+            if queued_templates and message.get("rows"):
+                if self.subscription_id != message.get("id"):
+                    return
+                # A registry or password-mode change can occur while another frame is being sent.
+                sources = {desktop_templates.template_key(b["template"]): b for b in self.bindings if "template" in b}
+                message["rows"] = [self._safe_row(sources[row["template_id"]])
+                                   if row.get("available") and row.get("template_id") in sources else row
+                                   for row in message["rows"]]
             await self.ws.send_json(message)
 
     def submit(self, msg):
@@ -231,6 +242,8 @@ class DesktopBridge:
         spec = next((action for action in row["actions"] if action["id"] == requested), None)
         if not spec:
             raise DesktopError("This PC has no access to this action.")
+        if "templates" in msg:
+            data = desktop_templates.action_values(self.catalog, spec["fields"], data, msg["templates"])
         validate_fields(spec["fields"], data)
         if row["domain"] == "action":
             preset = self.catalog.preset(row["entity_id"])
@@ -270,6 +283,7 @@ class DesktopBridge:
                 setattr(self, name, None)
         self.bindings = []
         self.watched_bindings.clear()
+        self.template_registry_ids.clear()
         self.subscription_id = ""
         self.initial_snapshot = ""
         self.next_flush = 0
@@ -277,6 +291,13 @@ class DesktopBridge:
         self.reindex = False
 
     def _safe_row(self, binding):
+        if "template" in binding:
+            source = binding["template"]
+            key = desktop_templates.template_key(source)
+            try:
+                return {"template_id": key, "available": True, "state": desktop_templates.render(self.catalog, source)}
+            except DesktopError as err:
+                return {"template_id": key, "available": False, "message": str(err)}
         try:
             return self.catalog.row(binding, include_capabilities=True)
         except ValueError:
@@ -288,6 +309,12 @@ class DesktopBridge:
             raise DesktopError("Select at most 128 entities per installation.")
         cleaned = []
         for binding in bindings:
+            if isinstance(binding, dict) and "template" in binding:
+                source = binding["template"]
+                if set(binding) != {"template"} or not isinstance(source, str) or len(source) > 1024:
+                    raise DesktopError("Use a widget template of at most 1024 characters.")
+                cleaned.append({"template": source})
+                continue
             if not isinstance(binding, dict) or not all(isinstance(v, str) and len(v) <= 256 for v in
                     (binding.get("entity_id", ""), binding.get("registry_id", ""))):
                 raise DesktopError("Invalid entity binding.")
@@ -306,12 +333,40 @@ class DesktopBridge:
         if self.unlisten:
             self.unlisten()
             self.unlisten = None
-        rows = [self._safe_row(b) for b in self.bindings]
+        rows = []
         # Only listen to entities actually shared with this PC.
         self.watched_bindings = {}
-        for binding, row in zip(self.bindings, rows, strict=True):
-            if row.get("domain") not in (None, "action"):
-                self.watched_bindings.setdefault(row["entity_id"], []).append(binding)
+        self.template_registry_ids.clear()
+        ordinary = {}
+        for binding in self.bindings:
+            if "template" not in binding:
+                row = self._safe_row(binding)
+                ordinary[id(binding)] = row
+                if row.get("domain") not in (None, "action"):
+                    self.watched_bindings.setdefault(row["entity_id"], []).append(binding)
+        for binding in self.bindings:
+            if "template" not in binding:
+                rows.append(ordinary[id(binding)])
+                continue
+            try:
+                deps = desktop_templates.dependencies(binding["template"])
+                if len(self.watched_bindings.keys() | set(deps)) > 128:
+                    raise DesktopError("Widget templates and readings can watch up to 128 entities per home.")
+                if not view_all(self.catalog.entry.options):
+                    items = [self.catalog.resolve({"entity_id": entity_id}, include_disabled=True)[1]
+                             for entity_id in deps]
+                    if any(item and item.disabled_by is not None for item in items):
+                        # Re-check when a shared entity is enabled. Start state listeners only
+                        # once every dependency is usable and has passed the PC's grant check.
+                        self.template_registry_ids.update(deps)
+                        raise DesktopError("This entity is unavailable.")
+                for entity_id in deps:
+                    self.watched_bindings.setdefault(entity_id, []).append(binding)
+                row = self._safe_row(binding)
+            except DesktopError as err:
+                row = {"template_id": desktop_templates.template_key(binding["template"]),
+                       "available": False, "message": str(err)}
+            rows.append(row)
         if self.watched_bindings:
             self.unlisten = async_track_state_change_event(self.hass, self.watched_bindings, self._changed)
         return rows
@@ -324,7 +379,8 @@ class DesktopBridge:
     @callback
     def _registry_changed(self, event):
         ids = {event.data.get("entity_id"), event.data.get("old_entity_id")} - {None}
-        if self.watched_bindings.keys() & ids or any(b.get("entity_id") in ids for b in self.bindings):
+        if (self.watched_bindings.keys() & ids or self.template_registry_ids & ids
+                or any(b.get("entity_id") in ids for b in self.bindings)):
             self.reindex = True
             self._schedule()
 
@@ -364,8 +420,9 @@ class DesktopBridge:
                 self.reindex = False
                 rows = self._watch()
             else:
-                rows = [self._safe_row(binding) for entity_id in changed
-                        for binding in self.watched_bindings.get(entity_id, ())]
+                affected = {id(binding): binding for entity_id in changed
+                            for binding in self.watched_bindings.get(entity_id, ())}
+                rows = [self._safe_row(binding) for binding in affected.values()]
             # Keep large multi-widget subscriptions below the transport envelope.
             for chunk in self._chunks(rows):
                 if identifier != self.subscription_id or self.closed:

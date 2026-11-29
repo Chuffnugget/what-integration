@@ -221,10 +221,13 @@ async def test_pairing_recovery_preserves_customizations(flow_hass, paired_entry
             data=dict(paired_entry.data) if source == "reauth" else None,
         )
         result = await choose_connection(flow_hass, result)
-        result = await flow_hass.config_entries.flow.async_configure(result["flow_id"], updated | DETAILS)
+        result = await flow_hass.config_entries.flow.async_configure(
+            result["flow_id"], updated | DETAILS | {"name": "Updated PC name"},
+        )
         assert result["reason"] == source + "_successful"
         reload.assert_called_once_with(paired_entry.entry_id)
     assert paired_entry.data == updated
+    assert paired_entry.title == "Updated PC name"
     assert paired_entry.unique_id == HELLO["device_id"]
     assert paired_entry.options == original_options | {
         "direct_enabled": True, "remote_enabled": True, "mqtt_enabled": False,

@@ -206,6 +206,13 @@ async def test_platforms_reconnect_reload_and_unload(tmp_path, start_offline, ca
             assert coordinator._task is None and coordinator._probe_task is None
             assert not [record for record in caplog.records if record.levelno >= 40 and "Error adding entity" in record.message]
             assert identities == {entity.unique_id: entity.entity_id for entity in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)}
+            last_seen = identities["audit-pc_app_last_seen"]
+            previous = hass.states.get(last_seen).state
+            assert previous not in ("unknown", "unavailable")
+            start_offline = True
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            await hass.async_block_till_done()
+            assert hass.states.get(last_seen).state == previous
             coordinator = entry.runtime_data
             assert await hass.config_entries.async_unload(entry.entry_id)
             await hass.async_block_till_done()

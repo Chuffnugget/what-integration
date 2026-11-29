@@ -12,6 +12,20 @@ Choose **View only** when pairing a display that should only show readings. To l
 
 Existing pairings that have never had Desktop sharing configured use the new default. Existing sharing selections, including empty control lists, keep their previous restrictions. Windows permissions for commands that Home Assistant sends to the PC are configured separately in WHAT.
 
+## Widget templates
+
+Home Assistant renders WHAT Desktop's Jinja expressions over the paired API or MQTT.
+Each installation supplies its own entity states and checks this PC's sharing
+permissions. A title such as `Desk · {{ states('light.desk') | title }}` updates
+when the light changes. In the Windows widget inspector, open **Widget templates**
+to preview titles, captions, icons, colours, visibility and widget-specific fields.
+
+State helpers take literal entity IDs. Shared attributes are available through
+`state_attr()`. For instance-wide queries or time-driven expressions, create a
+Home Assistant template sensor and share it with WHAT. Action argument templates
+run on the target's installation when the user clicks. Home Assistant checks the
+target, service, allowed fields and resulting values before executing the action.
+
 ## Automatic entity widgets
 
 Open **WHAT Desktop > Edit > +**, select the Home Assistant installation and pick an entity. WHAT uses its domain, device class, current attributes and supported actions to build the widget. Two homes can use the same entity ID. A widget stays bound to the installation where you selected it.

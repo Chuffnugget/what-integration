@@ -138,7 +138,7 @@ class DesktopCatalog:
             self._view = self._control.union(options.get(VIEW, ()))
         return self._view, self._control
 
-    def resolve(self, binding, *, write=False):
+    def resolve(self, binding, *, write=False, include_disabled=False):
         if not isinstance(binding, dict):
             raise DesktopError("Choose a shared entity.")
         requested = binding.get("registry_id") or binding.get("entity_id")
@@ -150,7 +150,7 @@ class DesktopCatalog:
             raise DesktopError("This entity is unavailable.")
         entity_id = item.entity_id if item else requested
         view, _ = self.grants()
-        if item is not None and item.disabled_by is not None:
+        if item is not None and item.disabled_by is not None and not include_disabled:
             raise DesktopError("This entity is unavailable.")
         if view_all(self.entry.options) or self._lights_granted(entity_id):
             if item is None and self.hass.states.get(entity_id) is None:

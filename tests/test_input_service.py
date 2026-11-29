@@ -61,7 +61,8 @@ def test_input_dispatch(service):
                 async_register=lambda domain, name, handler, **kw: handlers.update({name: handler}),
             ),
             registry=types.SimpleNamespace(
-                async_get=lambda id: types.SimpleNamespace(config_entries={"entry"}),
+                async_get_devices_for_composite_device_id=lambda identifier: [],
+                async_get=lambda id: types.SimpleNamespace(config_entry_id="entry"),
             ),
             config_entries=types.SimpleNamespace(async_get_entry=lambda id: entry),
             auth=types.SimpleNamespace(
@@ -94,3 +95,19 @@ def test_input_dispatch(service):
             await handlers[call.service](call)
         assert client.command.await_count == 3
     asyncio.run(run())
+
+
+def test_legacy_composite_device_resolves_only_one_loaded_pc(service):
+    from what_under_test.service_target import coordinator_for_device
+
+    devices = [types.SimpleNamespace(config_entry_id=owner) for owner in ("other", "pc")]
+    pc = types.SimpleNamespace(domain="what", runtime_data=object())
+    entries = {"pc": pc, "other": types.SimpleNamespace(domain="other", runtime_data=object())}
+    hass = types.SimpleNamespace(
+        registry=types.SimpleNamespace(async_get_devices_for_composite_device_id=lambda identifier: devices),
+        config_entries=types.SimpleNamespace(async_get_entry=entries.get),
+    )
+    assert coordinator_for_device(hass, "old-id") is pc.runtime_data
+    entries["other"] = types.SimpleNamespace(domain="what", runtime_data=object())
+    with pytest.raises(service.HomeAssistantError, match="ambiguous"):
+        coordinator_for_device(hass, "old-id")

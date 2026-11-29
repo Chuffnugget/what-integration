@@ -92,7 +92,8 @@ def test_service_admin_and_target(service):
                 async_register=lambda domain, name, handler, **kw: handlers.update({name: handler}),
             ),
             registry=types.SimpleNamespace(
-                async_get=lambda id: types.SimpleNamespace(config_entries={"entry"}),
+                async_get_devices_for_composite_device_id=lambda identifier: [],
+                async_get=lambda id: types.SimpleNamespace(config_entry_id="entry"),
             ),
             config_entries=types.SimpleNamespace(async_get_entry=lambda id: entry),
             auth=types.SimpleNamespace(

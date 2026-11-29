@@ -2,7 +2,7 @@
 from datetime import datetime
 import time
 
-from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
+from homeassistant.components.sensor import RestoreSensor, SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.const import EntityCategory
 from homeassistant.core import callback
 
@@ -37,7 +37,9 @@ UNITS = {
 
 async def async_setup_entry(hass, entry, async_add_entities):
     coordinator = entry.runtime_data
-    async_add_entities([AppDiagnostic(coordinator, key, name) for key, name in APP_SENSORS.items()])
+    async_add_entities([AppDiagnostic(coordinator, key, name) for key, name in APP_SENSORS.items()
+                        if key != "app_last_seen"])
+    async_add_entities([LastSeenDiagnostic(coordinator)])
     async_add_entities(
         [ConnectionDiagnostic(coordinator, key, name) for key, name in CONNECTION_SENSORS.items()],
     )
@@ -231,10 +233,7 @@ class AppDiagnostic(AppEntity, SensorEntity):
     def __init__(self, coordinator, key, name):
         super().__init__(coordinator, key, name)
         self.key = key
-        self._last_written = 0
-        if key == "app_last_seen":
-            self._attr_device_class = SensorDeviceClass.TIMESTAMP
-        elif key == "app_uptime":
+        if key == "app_uptime":
             self._attr_device_class = SensorDeviceClass.DURATION
             self._attr_native_unit_of_measurement = "s"
             self._attr_suggested_display_precision = 0
@@ -246,14 +245,7 @@ class AppDiagnostic(AppEntity, SensorEntity):
                 self._attr_device_class = SensorDeviceClass.DATA_SIZE
 
     @property
-    def available(self):
-        # Keep the last reception time visible after the PC disconnects.
-        return True if self.key == "app_last_seen" else super().available
-
-    @property
     def native_value(self):
-        if self.key == "app_last_seen":
-            return getattr(self.coordinator, "last_seen", None)
         field = {"app_uptime": "uptime_seconds", "app_cpu": "cpu_percent", "app_memory": "memory_bytes"}[self.key]
         value = self.app.get(field)
         if value is None:
@@ -270,10 +262,32 @@ class AppDiagnostic(AppEntity, SensorEntity):
             return {"measurement": "WHAT.exe CPU time across all logical processors; helpers excluded"}
         return None
 
+
+class LastSeenDiagnostic(AppEntity, RestoreSensor):
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator, "app_last_seen", APP_SENSORS["app_last_seen"])
+        self._restored = None
+        self._last_written = 0
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        if self.coordinator.last_seen is None:
+            previous = await self.async_get_last_sensor_data()
+            if previous and isinstance(previous.native_value, datetime) and previous.native_value.tzinfo is not None:
+                self._restored = previous.native_value
+
+    @property
+    def available(self):
+        return True
+
+    @property
+    def native_value(self):
+        return self.coordinator.last_seen or self._restored
+
     def _handle_coordinator_update(self):
-        if self.key != "app_last_seen":
-            super()._handle_coordinator_update()
-            return
         now = time.monotonic()
         # Fast sensor deltas can arrive many times a second. Record at most every
         # five seconds, plus the exact last reception time when a connection ends.

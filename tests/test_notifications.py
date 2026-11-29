@@ -56,7 +56,8 @@ def test_notification_service(service):
             async_register=lambda domain, name, handler, **kw: handlers.update({name: handler}),
         ),
             registry=types.SimpleNamespace(
-                async_get=lambda id: types.SimpleNamespace(config_entries={"entry"}),
+                async_get_devices_for_composite_device_id=lambda identifier: [],
+                async_get=lambda id: types.SimpleNamespace(config_entry_id="entry"),
             ),
             config_entries=types.SimpleNamespace(async_get_entry=lambda id: entry))
         service.register_notification_service(hass)
@@ -116,7 +117,8 @@ def test_pc_services_authorize_user_before_dispatch(service, monkeypatch, action
         hass = types.SimpleNamespace(
             auth=types.SimpleNamespace(async_get_user=AsyncMock(return_value=user)),
             services=types.SimpleNamespace(async_register=lambda d, n, h, **k: handlers.update({n: h})),
-            registry=types.SimpleNamespace(async_get=lambda identifier: types.SimpleNamespace(config_entries={"entry"})),
+            registry=types.SimpleNamespace(async_get_devices_for_composite_device_id=lambda identifier: [],
+                                           async_get=lambda identifier: types.SimpleNamespace(config_entry_id="entry")),
             config_entries=types.SimpleNamespace(async_get_entry=lambda identifier: entry),
         )
         service.register_notification_service(hass)

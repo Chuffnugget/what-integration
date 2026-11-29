@@ -14,6 +14,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er
 
 from custom_components.what.desktop_bridge import DesktopBridge
+from custom_components.what import desktop_templates
 from custom_components.what.desktop_catalog import ADVANCED, CONTROL, CONTROL_ALL_LIGHTS, DESKTOP_ACCESS, PRESETS, VIEW, VIEW_ALL, stable_keys
 
 pytestmark = pytest.mark.asyncio
@@ -31,6 +32,90 @@ async def request(bridge, op, **params):
     identifier = uuid.uuid4().hex
     await bridge._process(identifier, {"op": op, **params})
     return next(frame for frame in reversed(bridge.ws.frames) if frame.get("id") == identifier)
+
+
+async def test_widget_template_preview_updates_and_action_grants(flow_hass, paired_entry):
+    hass = flow_hass
+    hass.states.async_set("sensor.level", "unknown")
+    hass.states.async_set("input_text.pin", "hidden", {"mode": "password"})
+    hass.states.async_set("input_number.lamp", "4", {"min": 0, "max": 100, "step": 1})
+    calls = []
+
+    @callback
+    def record(call):
+        calls.append(call.data["value"])
+
+    hass.services.async_register("input_number", "set_value", record)
+    bridge = DesktopBridge(hass, paired_entry, Socket())
+    source = "{{ states('sensor.level') | int }}"
+    try:
+        sub = await request(bridge, "subscribe", bindings=[{"template": source}])
+        assert not sub["rows"][0]["available"]
+        hass.states.async_set("sensor.level", "19")
+        assert desktop_templates.render(bridge.catalog, source) == "19"
+        await asyncio.sleep(.15)
+        await hass.async_block_till_done()
+        row, = bridge.ws.frames[-1]["rows"]
+        assert row["state"] == "19" and row["template_id"] == sub["rows"][0]["template_id"]
+        samples = ["{% if is_state('sensor.level', '19') %}Level {{ states('sensor.level') }}{% endif %}",
+                   "{{ states('input_text.pin') }}", "{{ states.sensor.level.state }}"]
+        rows = (await request(bridge, "subscribe", bindings=[{"template": s} for s in samples]))["rows"]
+        assert rows[0]["state"] == "Level 19" and rows[1]["state"] == "unavailable"
+        assert not rows[2]["available"] and not calls
+        command = dict(binding={"entity_id": "input_number.lamp"}, action="input_number.set_value",
+                       templates={"value": source})
+        hass.states.async_set("sensor.level", "24")
+        assert (await request(bridge, "action", **command))["ok"] and calls == [24]
+        hass.states.async_set("sensor.level", "203")
+        assert not (await request(bridge, "action", **command))["ok"]
+        hass.config_entries.async_update_entry(paired_entry, options={VIEW: ["input_number.lamp"], CONTROL: []})
+        rows = (await request(bridge, "subscribe", bindings=[{"template": samples[0]}]))["rows"]
+        assert not rows[0]["available"]
+        assert not (await request(bridge, "action", **command))["ok"] and calls == [24]
+    finally:
+        await bridge.close()
+
+
+async def test_widget_template_signed_filter_literals(flow_hass, paired_entry):
+    catalog = DesktopBridge(flow_hass, paired_entry, Socket()).catalog
+    for expression, expected in (("175 | round(-1)", "180.0"), ("175 | round(+1)", "175.0"),
+                                 ("'unknown' | int(-1)", "-1"), ("'unknown' | float(-2.5)", "-2.5")):
+        assert desktop_templates.render(catalog, "{{ " + expression + " }}") == expected
+    for expression in ("175 | round(-13)", "1 | round(1 + 1)", "1 | int(false)", "1 | float(1 - 2)",
+                       "1 | int(-'bad')", "1 | round(-1.5)", "'x' | default(-1)"):
+        with pytest.raises(desktop_templates.DesktopError):
+            desktop_templates.dependencies("{{ " + expression + " }}")
+
+
+async def test_reenabling_shared_entity_resumes_template(flow_hass, paired_entry):
+    hass = flow_hass
+    registry = er.async_get(hass)
+    shared = registry.async_get_or_create("sensor", "example", "desk", disabled_by=er.RegistryEntryDisabler.USER)
+    private = registry.async_get_or_create("sensor", "example", "private", disabled_by=er.RegistryEntryDisabler.USER)
+    hass.config_entries.async_update_entry(paired_entry, options={VIEW: [shared.id], VIEW_ALL: False})
+    await hass.async_block_till_done()
+    bridge = DesktopBridge(hass, paired_entry, Socket())
+    try:
+        bindings = [{"template": "{{ states('" + item.entity_id + "') }}"} for item in (shared, private)]
+        result = await request(bridge, "subscribe", bindings=bindings)
+        assert not any(row["available"] for row in result["rows"])
+        assert not bridge.watched_bindings
+        assert bridge.template_registry_ids == {shared.entity_id}
+        # A change to the unshared entity alone must not trigger a new snapshot.
+        registry.async_update_entity(private.entity_id, disabled_by=None)
+        hass.states.async_set(private.entity_id, "51")
+        await hass.async_block_till_done()
+        assert not bridge.reindex and bridge.timer is None
+        registry.async_update_entity(shared.entity_id, disabled_by=None)
+        hass.states.async_set(shared.entity_id, "19")
+        await hass.async_block_till_done()
+        async with asyncio.timeout(3):
+            while not any(row.get("state") == "19" for row in bridge.ws.frames[-1].get("rows", [])):
+                await asyncio.sleep(.02)
+        assert set(bridge.watched_bindings) == {shared.entity_id}
+        assert not any(row.get("state") == "51" for frame in bridge.ws.frames for row in frame.get("rows", []))
+    finally:
+        await bridge.close()
 
 
 async def test_default_pairing_tracks_the_installation_and_controls_supported_entities(flow_hass, paired_entry):
@@ -408,7 +493,7 @@ async def test_scoped_discovery_control_and_rename(flow_hass, paired_entry):
     hass.config_entries.async_update_entry(paired_entry, options={VIEW_ALL: False})
     b = DesktopBridge(hass, paired_entry, Socket())
     await b.start()
-    assert b.ws.frames == [{"type": "desktop_ready"}]
+    assert b.ws.frames == [{"type": "desktop_ready", "widget_templates": True}]
     assert (await request(b, "search"))["total"] == 0
     hass.config_entries.async_update_entry(paired_entry, options={VIEW: stable_keys(hass, [lamp.entity_id])})
     row, = (await request(b, "search", query="office", limit=1))["rows"]
@@ -919,7 +1004,7 @@ async def test_open_page_uses_the_selected_installation_origin(flow_hass, paired
     with patch("custom_components.what.desktop_bridge.get_url", return_value="https://house.test:8123/path?private=yes") as get:
         await bridge.start()
     get.assert_called_once_with(flow_hass, prefer_external=remote)
-    assert bridge.ws.frames == [{"type": "desktop_ready", "web_url": "https://house.test:8123"}]
+    assert bridge.ws.frames == [{"type": "desktop_ready", "widget_templates": True, "web_url": "https://house.test:8123"}]
     await bridge.close()
 
 

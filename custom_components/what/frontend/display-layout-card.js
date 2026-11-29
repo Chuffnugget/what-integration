@@ -293,7 +293,34 @@ class WhatDisplayLayoutCard extends HTMLElement {
 class WhatDisplayLayoutEditor extends HTMLElement {
   setConfig(config){this._config=config;this.render();}
   set hass(hass){this._hass=hass;this.render();}
-  render(){if(!this._config||!this._hass)return;if(!this.shadowRoot)this.attachShadow({mode:'open'});const entities=Object.values(this._hass.states).filter(s=>s.entity_id.startsWith('sensor.') && Array.isArray(s.attributes.monitors));this.shadowRoot.innerHTML=`<label>Display arrangement sensor <select>${entities.map(s=>`<option value="${esc(s.entity_id)}" ${s.entity_id===this._config.entity?'selected':''}>${esc(s.attributes.friendly_name||s.entity_id)}</option>`).join('')}</select></label>`;this.shadowRoot.querySelector('select').onchange=e=>{this._config={...this._config,entity:e.target.value};this.dispatchEvent(new CustomEvent('config-changed',{detail:{config:this._config},bubbles:true,composed:true}));};}
+  render() {
+    if (!this._config || !this._hass) return;
+    if (!this.shadowRoot) {
+      const root = this.attachShadow({mode: 'open'});
+      const label = document.createElement('label');
+      this._select = document.createElement('select');
+      label.append('Display arrangement sensor ', this._select);
+      root.append(label);
+      this._select.addEventListener('change', () => {
+        this._config = {...this._config, entity: this._select.value};
+        this.dispatchEvent(new CustomEvent('config-changed', {
+          detail: {config: this._config}, bubbles: true, composed: true,
+        }));
+      });
+    }
+    const choices = Object.values(this._hass.states)
+      .filter(state => state.entity_id.startsWith('sensor.') && Array.isArray(state.attributes.monitors))
+      .map(state => [state.entity_id, state.attributes.friendly_name || state.entity_id]);
+    const options = this._select.options;
+    if (options.length !== choices.length + 1 || choices.some(([id, name], index) =>
+      options[index + 1].value !== id || options[index + 1].text !== name)) {
+      const prompt = new Option('Choose a display arrangement sensor', '');
+      prompt.disabled = true;
+      this._select.replaceChildren(prompt, ...choices.map(([id, name]) => new Option(name, id)));
+    }
+    const selected = choices.some(([id]) => id === this._config.entity) ? this._config.entity : '';
+    if (this._select.value !== selected) this._select.value = selected;
+  }
 }
 if(!customElements.get('what-display-layout-card'))customElements.define('what-display-layout-card',WhatDisplayLayoutCard);
 if(!customElements.get('what-display-layout-editor'))customElements.define('what-display-layout-editor',WhatDisplayLayoutEditor);

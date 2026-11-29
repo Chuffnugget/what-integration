@@ -69,7 +69,8 @@ def test_routes_only_to_enabled_pc_and_returns_result(service, leave_running):
                 async_register=lambda domain, name, handler, **kw: callbacks.update(handler=handler),
             ),
             registry=types.SimpleNamespace(
-                async_get=lambda identifier: types.SimpleNamespace(config_entries={"entry"}),
+                async_get_devices_for_composite_device_id=lambda identifier: [],
+                async_get=lambda identifier: types.SimpleNamespace(config_entry_id="entry"),
             ),
             config_entries=types.SimpleNamespace(async_get_entry=lambda identifier: entry),
             auth=types.SimpleNamespace(

@@ -118,9 +118,9 @@ class WhatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         ):
             self.hass.config_entries.async_schedule_reload(entry.entry_id)
 
-    def _update_pairing(self, entry, data, options, reason):
+    def _update_pairing(self, entry, data, options, reason, *, title):
         changed = self.hass.config_entries.async_update_entry(
-            entry, data=dict(entry.data) | data, options=dict(entry.options) | options,
+            entry, title=title, data=dict(entry.data) | data, options=dict(entry.options) | options,
         )
         clear_repairs(self.hass, entry)
         # Loaded entries reload through their update listener. Schedule explicitly
@@ -241,10 +241,10 @@ class WhatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 await self.async_set_unique_id(device_id)
                 if self._pairing_source == "reconfigure":
                     self._abort_if_unique_id_mismatch()
-                    return self._update_pairing(self._get_reconfigure_entry(), data, options, "reconfigure_successful")
+                    return self._update_pairing(self._get_reconfigure_entry(), data, options, "reconfigure_successful", title=name)
                 if self._pairing_source == "reauth":
                     self._abort_if_unique_id_mismatch()
-                    return self._update_pairing(self._get_reauth_entry(), data, options, "reauth_successful")
+                    return self._update_pairing(self._get_reauth_entry(), data, options, "reauth_successful", title=name)
                 self._abort_if_unique_id_configured()
                 options[DESKTOP_ACCESS] = self._desktop_access
                 if self._desktop_access == "selected":

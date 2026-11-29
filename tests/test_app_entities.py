@@ -26,6 +26,9 @@ def platforms(monkeypatch):
     class Entity:
         pass
 
+    class RestoreSensor(Entity):
+        pass
+
     class UpdateFeature(IntFlag):
         INSTALL = 1
 
@@ -38,7 +41,7 @@ def platforms(monkeypatch):
         "homeassistant": {}, "homeassistant.components": {},
         "homeassistant.const": {"EntityCategory": types.SimpleNamespace(CONFIG="config", DIAGNOSTIC="diagnostic")},
         "homeassistant.core": {"callback": lambda fn: fn},
-        "homeassistant.components.sensor": {"SensorEntity": Entity, "SensorDeviceClass": classes,
+        "homeassistant.components.sensor": {"SensorEntity": Entity, "RestoreSensor": RestoreSensor, "SensorDeviceClass": classes,
                                              "SensorStateClass": types.SimpleNamespace(MEASUREMENT="measurement")},
         "homeassistant.components.number": {"NumberEntity": Entity, "NumberMode": types.SimpleNamespace(BOX="box")},
         "homeassistant.components.switch": {"SwitchEntity": Entity},
@@ -109,7 +112,8 @@ def test_controls_require_permission_and_use_reported_values(platforms):
 def test_diagnostics_units_uptime_identity_and_disconnect(platforms):
     c = coordinator()
     entities = {key: platforms.sensor.AppDiagnostic(c, key, name)
-                for key, name in platforms.sensor.APP_SENSORS.items()}
+                for key, name in platforms.sensor.APP_SENSORS.items() if key != "app_last_seen"}
+    entities["app_last_seen"] = platforms.sensor.LastSeenDiagnostic(c)
     assert entities["app_uptime"]._attr_unique_id == "pc_app_uptime"
     assert entities["app_uptime"].native_value == 120
     assert entities["app_memory"].native_value == 117.7
@@ -133,7 +137,7 @@ def test_app_updates_ignore_unrelated_sensor_deltas(platforms, monkeypatch):
     c.last_update_success = False
     cpu._handle_coordinator_update()
     assert cpu.writes == 2
-    seen = platforms.sensor.AppDiagnostic(c, "app_last_seen", "Last seen")
+    seen = platforms.sensor.LastSeenDiagnostic(c)
     c.last_update_success = True
     monkeypatch.setattr(platforms.sensor.time, "monotonic", lambda: 100)
     seen._handle_coordinator_update()

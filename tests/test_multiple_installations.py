@@ -1,5 +1,6 @@
 """Live Qt publishing to independent Home Assistant installations and brokers."""
 import asyncio
+import hashlib
 import json
 import os
 import socket
@@ -112,7 +113,7 @@ def test_multiple_installations_share_and_isolate_brokers(modules, monkeypatch, 
                     self.tasks = []
 
                 async def start(self):
-                    await self.stream.send_json({"type": "desktop_ready"})
+                    await self.stream.send_json({"type": "desktop_ready", "widget_templates": True})
 
                 def submit(self, request):
                     self.tasks.append(asyncio.create_task(self.respond(request)))
@@ -126,6 +127,8 @@ def test_multiple_installations_share_and_isolate_brokers(modules, monkeypatch, 
                     reply = {"type": "desktop_result", "id": request["id"], "ok": True}
                     if request["op"] == "subscribe":
                         reply["rows"] = [
+                            {"template_id": "template:" + hashlib.sha256(ref["template"].encode()).hexdigest(),
+                             "state": "Fixture template", "available": True} if "template" in ref else
                             {**ref, "state": "streaming"} for ref in request["bindings"]
                         ]
                     elif request["op"] == "detail":
@@ -139,6 +142,10 @@ def test_multiple_installations_share_and_isolate_brokers(modules, monkeypatch, 
                                        self.stream.sent + 1, {**reply, "data": {"image": "stale"}})
                         await publish(self.coordinator.hass, self.stream.base + "/in", stale)
                         reply["data"] = {"image": "data:image/jpeg;base64," + "a" * 131072}
+                    elif request["op"] == "action":
+                        assert request["binding"] == {"entity_id": "input_number.level"}
+                        assert request["action"] == "input_number.set_value" and request["data"] == {}
+                        assert request["templates"] == {"value": "{{ states('sensor.level') | int }}"}
                     await self.stream.send_json(reply)
 
             monkeypatch.setattr(coordinator_module.WhatCoordinator, "_desktop_session",
@@ -179,6 +186,7 @@ def test_multiple_installations_share_and_isolate_brokers(modules, monkeypatch, 
                 await until(lambda: stem.with_suffix(".desktop-verified").exists() or process.poll() is not None)
                 assert process.poll() is None, (tmp_path / "qt.txt").read_text(errors="replace")
                 assert ("House 1", "detail") in seen
+                assert ("House 1", "action") in seen
                 assert all(name == "House 1" for name, _ in seen)
                 stem.with_suffix(".command").write_text("disable-first")
                 await until(lambda: all(c.readings["fixture"]["value"] == 2 for c in coordinators[1:]))
