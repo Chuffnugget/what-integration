@@ -24,7 +24,9 @@ def setup_readings(entry, async_add_entities, factory, *, binary=False, exclude=
     size = 4
 
     def matches(identifier, row):
-        return (row is not None and identifier not in exclude
+        # Image readings are served by the dedicated album-art image entity;
+        # a Base64 blob must never become a sensor state on either platform.
+        return (row is not None and identifier not in exclude and row["kind"] != "image"
                 and (row["kind"] == "binary") == binary)
 
     def register_batch(count):

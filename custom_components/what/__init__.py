@@ -11,7 +11,7 @@ from .services import register_services
 from .remote import setup_remote, REGISTRY
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
-PLATFORMS = [Platform.NUMBER, Platform.SENSOR, Platform.BINARY_SENSOR, Platform.MEDIA_PLAYER, Platform.BUTTON, Platform.SELECT, Platform.TEXT, Platform.LIGHT, Platform.SWITCH, Platform.UPDATE]
+PLATFORMS = [Platform.NUMBER, Platform.SENSOR, Platform.BINARY_SENSOR, Platform.MEDIA_PLAYER, Platform.BUTTON, Platform.SELECT, Platform.TEXT, Platform.LIGHT, Platform.SWITCH, Platform.UPDATE, Platform.IMAGE]
 
 
 async def async_setup(hass: HomeAssistant, config) -> bool:

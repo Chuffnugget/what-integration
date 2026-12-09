@@ -93,7 +93,10 @@ Assistant device exposes these controls:
 
 - **Windows media**: output volume/mute, play/pause/stop, previous/next, seek,
   shuffle and repeat. Playback actions depend on the current Windows media
-  session and what its app supports. Track titles retain their separate privacy setting.
+  session and what its app supports. Track titles, artists and album art retain
+  their separate privacy setting. When titles are permitted, the current track's
+  album art also arrives as an **image** entity ("Album art"), served as a
+  downscaled JPEG and never included in the controls payload.
 - **Power buttons**: sleep, hibernate, reboot, shutdown and lock.
 - **Power selectors**: installed power plans, plus plugged-in and battery power
   modes when the Windows API supports them.
