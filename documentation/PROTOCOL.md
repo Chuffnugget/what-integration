@@ -11,6 +11,31 @@ its own subscriptions, in-flight requests and route lifetime. Route changes disc
 old results and refresh state. An action with a lost acknowledgement is never retried
 automatically.
 
+If a request reaches the limit for concurrent Desktop reads or the per-second
+request limit, the integration replies with an unsuccessful `desktop_result`.
+An action rejected as busy has not started. Cancellations of pending reads are
+processed even while the read queue is full.
+
+MQTT session sequence numbers are consecutive in both directions, including
+keepalives. A gap ends the session. The replacement receives a fresh snapshot
+and re-establishes its Desktop subscription.
+
+When a widget changes its subscription, WHAT keeps accepting updates under the
+previous ID until Home Assistant acknowledges the replacement. It retries a
+timed-out subscription with backoff.
+
+Large initial subscriptions span several frames. The first frame is a
+`desktop_result` and subsequent chunks are `desktop_states` with the same ID.
+The integration sends `snapshot_complete: true` on the last chunk, including
+single-frame replies. WHAT retains readings between chunks. Older integrations
+omit the marker and send an explicit unavailable row for revoked entities.
+
+For readings published by this paired PC, Home Assistant can return `local_pc`
+and `local_reading_id` after checking the entity registry and this PC's access.
+Once a local sample is available, WHAT can send `prefer_local: true` for that
+binding. Home Assistant still reports changes in identity or access. WHAT requests
+remote values again if the local source stops or a widget needs HA attributes.
+
 Desktop catalogue searches match words across the shared entity's name, entity ID,
 device, area and integration. Search replies include a page of `rows`, the number
 of matching entities in `total`, and the number shared with this PC before filtering
@@ -58,7 +83,10 @@ explicitly permitted commands_v1 extension described below.
 
 Authenticate within five seconds:
 `{"type":"auth","protocol":2,"token":"<64 hex characters>"}`.
-The server sends `hello` (protocol, device_id, name, app_version), then a full snapshot. Changed readings are pushed promptly; the configured
+The server sends `hello` (protocol, device_id, name, app_version), then a full snapshot.
+WHAT filters numeric changes using the PC's publishing preset and per-sensor
+overrides before comparing each connection's state. Events for the affected
+sensor and changes in availability go through immediately. The configured
 1 to 300 second interval is a heartbeat. Maximum eight clients.
 
 Snapshot fields:
@@ -70,9 +98,10 @@ Snapshot fields:
 - `sample_time`: snapshot Unix time; `sample_age`: HWiNFO age, or -1.
 - `publish_seconds`, `license`: self-reported unknown/free/pro, `sensors`: list.
 
-Each selected reading has `id`, `source` (windows/hwinfo), `group`, `name`, `unit`,
+Each selected reading has `id`, `source` (the module key), `group`, `name`, `unit`,
 legacy integer `type`, `kind` (number/text/binary/timestamp), `available`, `value`,
-and optional `state_class` (empty/measurement/total_increasing).
+and optional `state_class` (empty/measurement/total/total_increasing).
+Reading IDs must be 1 to 512 characters in snapshots, selected IDs and delta removals.
 Numbers must be finite; binary values are JSON booleans; strings are at most 255
 characters. Timestamps are ISO 8601 with a timezone. Unavailable values MUST be
 null. Non-numeric readings have empty units/state classes. Additional UI metadata
@@ -87,6 +116,31 @@ valid. Wrong types, invalid timestamps, NaN, duplicate IDs and identity changes
 are rejected. Changing an established reading's kind/unit makes it unavailable
 to avoid corrupting its history. Full snapshot payloads are complete replacements.
 Unselected/missing readings become unavailable, never zero.
+
+The `flux` source uses the standard numeric sensor stream over WHAT API and
+MQTT with `state_class: measurement`. Both colour temperatures stay in kelvin
+regardless of the configured Celsius or Fahrenheit preference. WHAT accepts
+two-field updates as well as the additional fields sent by f.lux 4.150.
+
+| f.lux field | Reading ID | Value on the WHAT connection |
+| --- | --- | --- |
+| `ct` | `flux_colour_temperature` | Colour temperature in `K` |
+| `bri` | `flux_relative_brightness` | Relative brightness multiplied by 100, in `%` |
+| `unitfade` (optional) | `flux_unit_fade` | Raw value from 0 to 1 with an empty unit |
+| `huect` (optional) | `flux_hue_colour_temperature` | Hue colour temperature in `K` |
+
+The optional Extended Controls module also publishes selected schedule readings
+as `flux_day_target`, `flux_evening_target` and `flux_bedtime_target` in kelvin.
+The optional top-level `flux` object advertises `extended_enabled`,
+`control_enabled`, `available` and an `actions` list for the current connection.
+When all three flags are true, an advertised action can be requested once with
+`"action":"flux","args":{"operation":"warmer"}`. The PC checks the connection’s
+permissions again before dispatching it. The result reports delivery to f.lux;
+button presses do not establish the state of a toggle or confirm a colour change.
+
+HWiNFO temperature readings can include the boolean `temperature_delta`. When
+true, the reading measures a difference, such as the distance to TjMAX. For
+example, a margin of 20 °C converts to 36 °F.
 
 HWiNFO IDs remain three 8-digit hexadecimal components: sensor ID, instance and
 reading ID. Windows IDs have win_ prefixes; volume and adapter identities use
@@ -122,6 +176,19 @@ telemetry frame increments sequence by one. A delta has `type: "delta"`, `sequen
 or newly selected rows, and `removed` containing IDs no longer shared. Other
 envelope fields retain their snapshot meanings; `publish_seconds` is the heartbeat.
 A heartbeat can be a delta with empty sensors/removed arrays.
+
+Clients may also offer `"metadata_delta_v1": true` in auth. Once hello confirms both
+capabilities, a delta can omit unchanged `selected_sensor_ids` and `voicemeeter`.
+An included field replaces its previous value, including an empty selection. A
+full snapshot clears any previously shared fields it omits. Each authenticated
+connection keeps its own baseline, including MQTT sessions.
+
+Clients can independently offer `"flux_delta_v1": true` with `delta_v1`.
+Once hello confirms both flags, an omitted `flux` field on a delta retains the
+previous f.lux controls. A permission or availability change sends a replacement
+object. Turning Extended Controls off sends a full snapshot without `flux`,
+which clears the grant. Clients without this capability receive the current
+object on every emitted frame while Extended Controls are on.
 
 HA validates each frame before applying it. Missing baselines, gaps, malformed
 rows, invalid removals and an accumulated catalog above 10,000 readings cause a
@@ -176,6 +243,27 @@ Session invalidation, permission changes and expired dispatch deadlines cancel
 commands that have not begun. A command already executing cannot be undone by
 disconnecting. The open_url action accepts only HTTP/HTTPS. Arbitrary shell
 execution requires the separate extension below.
+
+## Voicemeeter
+
+The optional `voicemeeter` module in a snapshot identifies the mixer edition
+and version. Each paired installation receives its own permission-filtered view.
+Readings selected for sharing, including meters, use the normal `sensors`
+stream with source `voicemeeter`. Control discovery uses `voicemeeter.channels`
+when `enabled`, `connected` and `control_enabled` are all true.
+
+Each channel has a stable `strip_0`–`strip_7` or `bus_0`–`bus_7` ID, a display
+name, `gain` in dB and a Boolean `muted` value. Its optional `controls` list
+describes the additional controls available on that channel. Each descriptor
+has `id`, `name`, `type` and `value`. A `switch` carries a Boolean.
+A `number` also supplies `min`, `max`, `step` and optionally `unit`.
+Editions and channel types can advertise different controls.
+
+The `voicemeeter` command takes `channel`, `parameter` and `value`. Use
+`gain`, `mute` or an advertised control ID as the parameter. For example,
+`{"channel":"strip_0","parameter":"solo","value":true}` enables solo when
+the input strip offers it. The PC checks the installation's permissions on
+each command. Home Assistant displays the values reported by the mixer.
 
 ## Optional iCUE data and controls
 
@@ -284,7 +372,10 @@ still invalidate every affected stream.
 
 `connection_options` describes only the receiving installation. Cleanup requests
 are sent only to the chosen installation; its authenticated session must return
-the preview and removal replies. UI entity lookups retain their installation name.
+the preview and removal replies. Disconnecting invalidates outstanding cleanup
+previews. Removal checks both the registry entry and its PC key again, so reusing
+an entity name cannot add a different reading to a reviewed list. UI entity
+lookups retain their installation name.
 
 Remote-only onboarding stores explicitly supplied pairing credentials and enables
 the selected receiver. It creates no trusted readings until a full authenticated
@@ -326,15 +417,19 @@ the receiving installation. It contains no token or broker credentials.
 
 The integration applies this PC-authenticated configuration without reloading its
 entry. A manually changed pairing or credential still triggers the normal reload.
-For an initial MQTT-only pairing, the profile supplies the direct endpoint and
-certificate pin; an existing manually configured direct address stays unchanged.
+An MQTT-paired entry learns the PC's advertised direct address and port when its
+fingerprint matches the pairing. Subsequent advertisements can update the learned
+endpoint after a DHCP or port change. An address entered manually takes precedence.
+Leaving the direct address empty in API pairing keeps the entry remote-only.
 
 A replacement receives one snapshot for validation and cannot issue commands or
 receive the ongoing stream yet. After draining outstanding command replies, Home
 Assistant sends `transport_activate` with a fresh 32-character hex `id` and the
 profile `revision`. WHAT checks that the candidate matches the current selection,
 revokes the old peers and their command leases, and replies with a `command_result`.
-Home Assistant then adopts the candidate. Commands are never replayed.
+Home Assistant then adopts the candidate and saves the verified startup route.
+The active reader keeps processing changes on its original deadline during
+verification. Commands are never replayed.
 
 Failed validation or a changed revision leaves the current stream active. After
 30 seconds without activation, WHAT restores its previous transport selection and

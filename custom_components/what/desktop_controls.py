@@ -216,7 +216,8 @@ def controls(entity_id, attrs, has_service, script_fields=None):
         if features & 32:
             choice("set_fan_speed", "Fan speed", "fan_speed", attrs.get("fan_speed_list"))
     if domain == "lawn_mower":
-        for bit, service, label in ((1, "start_mowing", "Start mowing"), (2, "pause", "Pause"), (4, "dock", "Dock")):
+        for bit, service, label in ((1, "start_mowing", "Start mowing"), (2, "pause", "Pause"),
+                                    (4, "dock", "Dock"), (8, "stop", "Stop")):
             if features & bit:
                 add(service, label, confirm=service == "start_mowing")
     if domain == "lock":

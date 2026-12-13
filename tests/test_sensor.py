@@ -16,7 +16,7 @@ def sensor(monkeypatch):
     class RestoreSensor(Sensor):
         pass
     classes = types.SimpleNamespace(**{name: name.lower() for name in (
-        "TEMPERATURE", "VOLTAGE", "CURRENT", "POWER", "FREQUENCY", "DATA_SIZE",
+        "TEMPERATURE", "TEMPERATURE_DELTA", "VOLTAGE", "CURRENT", "POWER", "FREQUENCY", "DATA_SIZE",
         "DATA_RATE", "DURATION", "TIMESTAMP", "ENUM", "SIGNAL_STRENGTH", "DISTANCE")})
     for name, values in {
         "homeassistant": {}, "homeassistant.components": {},
@@ -34,6 +34,37 @@ def sensor(monkeypatch):
     module = importlib.import_module(name)
     yield module
     sys.modules.pop(name, None)
+
+
+@pytest.mark.parametrize("transport", ["api", "mqtt"])
+def test_all_windows_statistics_choices_reach_sensor_on_snapshot_and_delta(sensor, transport):
+    from what_under_test.mqtt_transport import encode, decode
+    from what_under_test.api import encode_payload
+    from what_under_test.protocol import StreamState, decode_json
+
+    stream = StreamState(metadata_deltas=True)
+    classes = ("", "measurement", "total", "total_increasing")
+    keys = [f"custom_{i:032x}" for i in range(len(classes))]
+    for sequence in (1, 2):
+        rows = [dict(test_protocol.SNAPSHOT["sensors"][0], id=key, source="custom", unit="kWh",
+                     type=0, state_class=cls, value=i+10*sequence)
+                for i, (key, cls) in enumerate(zip(keys, classes))]
+        wire = dict(test_protocol.SNAPSHOT, sequence=sequence, sensors=rows)
+        if sequence == 1:
+            wire.update(selected_sensor_ids=keys)
+        else:
+            wire.update(type="delta", base_sequence=1, removed=[])
+        if transport == "mqtt":
+            _, wire = decode("test", "pc", encode("test", "pc", "e", "s", sequence, wire))
+        else:
+            wire = decode_json(encode_payload(wire))
+        incoming = stream.accept(wire, "pc-1", True)
+        assert set(incoming.readings) == set(incoming["selected_sensor_ids"]) == set(keys)
+        coordinator = types.SimpleNamespace(readings=incoming.readings)
+        for i, key in enumerate(keys):
+            entity = sensor.HardwareSensor(coordinator, key, incoming.readings[key])
+            assert entity.native_value == i+10*sequence
+            assert entity._attr_state_class == (classes[i] or None)
 
 
 @pytest.mark.parametrize("source", ["windows", "hwinfo", "icue", "nvidia"])
@@ -211,9 +242,22 @@ def test_coretemp_margin_is_not_an_absolute_temperature(sensor):
            "unit": "°C", "kind": "number", "value": 20}
     margin = sensor.HardwareSensor(types.SimpleNamespace(), "coretemp_cpu_0_core_0_distance_to_tjmax", row)
     temperature = sensor.HardwareSensor(types.SimpleNamespace(), "coretemp_cpu_0_core_0_temperature", row)
-    assert margin._attr_device_class is None
+    assert margin._attr_device_class == "temperature_delta"
     assert margin._attr_native_unit_of_measurement == "°C"
     assert temperature._attr_device_class == "temperature"
+
+
+@pytest.mark.parametrize("name,metadata,expected", [
+    ("CPU headroom", {"temperature_delta": True}, "temperature_delta"),
+    ("Core 0 Distance to TjMAX", {}, "temperature_delta"),
+    ("Core 0 Distance to TjMAX", {"temperature_delta": False}, "temperature"),
+    ("CPU Package", {}, "temperature"),
+])
+def test_hwinfo_thermal_headroom(sensor, name, metadata, expected):
+    row = {"source": "hwinfo", "group": "CPU", "name": name, "unit": "°C",
+           "kind": "number", "value": 20, **metadata}
+    entity = sensor.HardwareSensor(types.SimpleNamespace(), "reading", row)
+    assert entity._attr_device_class == expected
 
 
 @pytest.mark.parametrize("unit,device_class,value", [("dBm", "signal_strength", -64), ("m", "distance", 12.5)])

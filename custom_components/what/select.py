@@ -8,6 +8,7 @@ from .icue_lighting import discover_lighting
 from .icue_lighting_select import LightingLinkSelect
 from .icue_automation import discover_automation
 from .select_options import option_labels
+from .voicemeeter import MixerBusMode, discover_controls
 
 # Serialize actions within this platform; commands are never replayed.
 PARALLEL_UPDATES = 1
@@ -16,6 +17,7 @@ PARALLEL_UPDATES = 1
 async def async_setup_entry(hass, entry, async_add_entities):
     from .beacn import discover_beacn
     discover_beacn(entry, async_add_entities, "select")
+    discover_controls(entry, async_add_entities, MixerBusMode)
     discover_displays(entry, async_add_entities, "select")
     discover_automation(entry, async_add_entities)
     discover_lighting(
@@ -64,7 +66,8 @@ class IcueEqualizer(IcueEntity, SelectEntity):
         super().__init__(coordinator, device, "equalizer", "Equalizer preset")
     @property
     def prop(self):
-        return next((p for p in (self.device or {}).get("properties", []) if p["id"] == 5), {})
+        return self.coordinator.icue_index.properties.get(self.icue_id, {}).get(5, {})
+    observed_value = prop
     @property
     def available(self):
         return super().available and self.prop.get("writable", False)

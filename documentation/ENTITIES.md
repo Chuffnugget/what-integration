@@ -2,6 +2,67 @@
 
 ## Entities
 
+### f.lux
+
+1. On the PC, enable **Modules → f.lux** in WHAT and click **Copy URL**.
+2. In f.lux, open **Options and Smart Lighting → Connected Lighting** and
+   paste the URL into **Post to this URL when f.lux changes**.
+3. Adjust the colour temperature in f.lux to send an update. In WHAT, open
+   **Sensors** and choose the readings to share with each installation.
+
+The PC’s **f.lux** device in Home Assistant supports up to four live lighting
+sensors over WHAT API or MQTT. Older f.lux versions may send only the first
+two readings.
+
+| Sensor | Meaning |
+| --- | --- |
+| Colour temperature | The f.lux lighting target in kelvin (K). Lower values give warmer light. |
+| Relative brightness | The lighting level f.lux requests as a percentage. A value of 0.5 from f.lux appears as 50%. Monitor backlight settings are independent. |
+| Unit fade | The raw, unitless `unitfade` value from f.lux, from 0 to 1. |
+| Hue colour temperature | The separate `huect` value from f.lux in kelvin (K). |
+
+By default f.lux sends updates when the lighting changes. For connection
+monitoring, enable once-per-minute updates in f.lux and **Expect Updates Every
+Minute** in WHAT. After three missed updates, the readings become unavailable
+until the next update arrives.
+
+#### Extended controls
+
+On the PC, enable **Extended Controls** in the f.lux module and allow Home
+Assistant control. With a compatible running copy of f.lux, the device offers
+buttons to raise or lower brightness, make the active schedule warmer or cooler,
+toggle a one-hour pause, and toggle Darkroom or grayscale. Remote connections
+also require the PC’s cloud control permission. MQTT follows the connection’s
+configured local or cloud scope.
+
+Warmer and cooler can change the saved target for the active time of day.
+Desktop brightness adjustments operate independently of the relative brightness
+sent to connected lights. A button press records a request; use the live
+readings or saved daytime, evening and bedtime target sensors to observe changes
+where applicable. Darkroom may display a confirmation on the PC.
+
+### VB-Audio Voicemeeter
+
+Enable **Modules → Voicemeeter** in WHAT. To share a meter without granting
+control, select its peak level in **Sensors**. Peak levels use dBFS and indicate
+the signal currently reaching the input or output. Channel gain in dB is the
+fader position.
+
+Enable **Allow Home Assistant Control** to discover controls on this PC’s
+**Voicemeeter** device. WHAT reports the channels and controls available on
+the running Standard, Banana or Potato mixer.
+
+| Entity | What it controls |
+| --- | --- |
+| Gain number and mute switch | The fader and mute state of one input strip or output bus |
+| Solo switch | The selected input strip |
+| Low, mid and high EQ numbers | The virtual input’s three-band equalizer |
+| Bus mode selector | One output’s active mode, such as Normal or Composite |
+| Additional switches and numbers | Available bus routes, processing and other mixer settings. Enable the individual entities from the device’s disabled entities list. |
+
+Changes made directly in Voicemeeter appear in these entities. Use WHAT on the
+PC for scripts, MacroButtons, MIDI, audio device assignment and audio inserts.
+
 ### Corsair iCUE
 
 Enable the Corsair iCUE module on the PC, allow WHAT in iCUE's SDK/software
@@ -156,7 +217,14 @@ guide for the available readings and update settings.
 Notifications require its optional installed package and Windows permission.
 Window titles, notification contents, event messages and track metadata default
 off. HA recorder may retain sensitive data already shared; disabling collection
-does not erase that history. Use a modest selected set to limit recorder growth.
+does not erase that history.
+
+Use **Diagnostics → Sensor Publishing** on the PC to identify frequent updates.
+**Balanced** and **Efficient** slow down changing numbers such as per-core CPU
+load while keeping local widgets responsive. Expand a reading in **Sensors**
+to set its interval and minimum change. For live readings you never need in
+history, preview **WHAT → Generate Recorder exclusions** in Home Assistant
+under **Developer tools → Actions**. The action only returns YAML for review.
 
 ## Connection / troubleshooting
 

@@ -15,7 +15,7 @@ import uuid
 from types import SimpleNamespace
 import aiohttp
 from .protocol import MAX_MESSAGE, ProtocolError, decode_json
-from .api import AuthenticationError, DecodedMessage
+from .api import AuthenticationError, DecodedMessage, encode_payload
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -23,7 +23,7 @@ MAX_PACKET = 12 * 1024 * 1024
 
 
 def encode(token, direction, epoch, session, seq, message):
-    body = base64.b64encode(json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode()).decode()
+    body = base64.b64encode(encode_payload(message)).decode()
     content = f"{direction}\n{epoch}\n{session}\n{seq}\n{body}".encode()
     return json.dumps(
         {
@@ -73,6 +73,7 @@ class MqttSocket:
         self.sent = self.received = 0
         self.send_lock = asyncio.Lock()
         self.closed = False
+        self._notify_on_close = True
         self.close_code = None
         self.queue = asyncio.Queue(maxsize=32)
         self.unsubscribe = None
@@ -102,6 +103,7 @@ class MqttSocket:
                     return
                 self.received = obj["seq"]
                 if body.get("type") == "transport_close":
+                    self._notify_on_close = False
                     self._end()
                     return
                 self.queue.put_nowait(DecodedMessage(body))
@@ -148,14 +150,18 @@ class MqttSocket:
                 self._end()
 
     async def send_json(self, message):
-        from homeassistant.components import mqtt
         message = dict(message)
         message.pop("token", None)  # Pairing secret never leaves the host via the broker.
+        await self._publish(message)
+
+    async def _publish(self, message, *, closing=False):
+        from homeassistant.components import mqtt
+
         async with asyncio.timeout(10):
             # Keep sequence allocation and delivery ordered across keepalives,
             # Desktop state updates, and commands sharing this session.
             async with self.send_lock:
-                if self.closed:
+                if self.closed and not closing:
                     raise ConnectionError("MQTT session closed")
                 self.sent += 1
                 await mqtt.async_publish(
@@ -173,26 +179,33 @@ class MqttSocket:
         return None
 
     def _end(self):
+        if self.closed:
+            return
         self.closed = True
         while not self.queue.empty():
             self.queue.get_nowait()
         self.queue.put_nowait(SimpleNamespace(type=aiohttp.WSMsgType.CLOSED, data=None))
 
     async def close(self, *, notify=True):
-        if notify and not self.closed:
+        self._end()
+        tell_peer = self._notify_on_close and notify
+        self._notify_on_close = False
+        # Relinquish local resources before the first cancellable operation.
+        # The peer notification may hang, and WhatClient no longer owns us.
+        ping, self.ping_task = self.ping_task, None
+        if ping:
+            ping.cancel()
+        unsubscribe, self.unsubscribe = self.unsubscribe, None
+        if unsubscribe:
+            unsubscribe()
+        if ping:
+            await asyncio.gather(ping, return_exceptions=True)
+        if tell_peer:
             try:
                 async with asyncio.timeout(2):
-                    await self.send_json({"type": "transport_close"})
+                    await self._publish({"type": "transport_close"}, closing=True)
             except Exception:
                 pass
-        self._end()
-        if self.unsubscribe:
-            self.unsubscribe()
-            self.unsubscribe = None
-        if self.ping_task:
-            self.ping_task.cancel()
-            await asyncio.gather(self.ping_task, return_exceptions=True)
-            self.ping_task = None
 
 
 async def probe_preference(hass, device, token, epoch):
@@ -213,20 +226,32 @@ async def probe_preference(hass, device, token, epoch):
 
 
 async def watch_mqtt(coordinator):
-    """Prepare the replacement before offering it to the existing stream owner."""
+    """Keep one announcement watcher alive while MQTT is enabled."""
     from homeassistant.components import mqtt
-    from homeassistant.core import callback
     if not hasattr(mqtt, "async_on_subscribe_done"):
         _LOGGER.error(
             "WHAT MQTT subscription API is unavailable; use a supported Home Assistant version (2026.9 or later)",
         )
         return
-    if not await mqtt.async_wait_for_mqtt_client(coordinator.hass):
-        _LOGGER.warning(
-            "WHAT cannot start its MQTT connection: configure or repair Home Assistant's "
-            "MQTT integration, then reload this WHAT entry",
-        )
-        return
+    delay = 1
+    while not coordinator._stopping and not coordinator._stream_ended:
+        try:
+            if await mqtt.async_wait_for_mqtt_client(coordinator.hass):
+                await _watch_mqtt_once(coordinator, mqtt)
+                return
+            if delay == 1:
+                _LOGGER.warning("WHAT is waiting for Home Assistant's MQTT integration. Retrying automatically")
+        except Exception as err:
+            _LOGGER.log(logging.WARNING if delay == 1 else logging.DEBUG,
+                        "WHAT MQTT watcher failed (%s). Retrying in %ss", type(err).__name__, delay)
+        await asyncio.sleep(delay)
+        delay = min(60, delay * 2)
+
+
+async def _watch_mqtt_once(coordinator, mqtt):
+    """Prepare the replacement before offering it to the existing stream owner."""
+    from homeassistant.core import callback
+
     queue = asyncio.Queue(maxsize=1)
     @callback
     def announce(message):
@@ -256,6 +281,17 @@ async def watch_mqtt(coordinator):
     )
     candidate = None
     last_probe = float("-inf")
+
+    def waiting_for_direct():
+        # A restarted HA entry can be waiting for its first MQTT socket when
+        # the PC requests API. Older MQTT pairings used localhost as a placeholder.
+        options = getattr(coordinator.entry, "options", {})
+        host = getattr(coordinator.entry, "data", {}).get("host")
+        direct = options.get("direct_enabled", bool(host) and host != "localhost")
+        return (getattr(coordinator, "_mqtt_preferred", False)
+                and direct and options.get("direct_address_source") != "disabled"
+                and not getattr(coordinator.client, "ws", None))
+
     try:
         while not coordinator._stopping:
             epoch, preferred, needs_probe = await queue.get()
@@ -268,7 +304,7 @@ async def watch_mqtt(coordinator):
                 continue
             if preferred and active and coordinator.client.ws and coordinator.client.ws.epoch == epoch:
                 continue
-            if not preferred and not active:
+            if not preferred and not active and not (needs_probe and waiting_for_direct()):
                 continue
             if needs_probe:
                 if time.monotonic() - last_probe < 2:
@@ -286,8 +322,13 @@ async def watch_mqtt(coordinator):
                 active = getattr(coordinator.client, "transport", None) == "mqtt"
                 if preferred and active and coordinator.client.ws and coordinator.client.ws.epoch == epoch:
                     continue
-            coordinator._mqtt_preferred = preferred
-            if not preferred and (not active or getattr(coordinator.entry, "options", {}).get("direct_enabled") is False):
+            # The coordinator may already be waiting on its offer queue. Give it
+            # the authenticated candidate there, then commit the preference from
+            # the PC's activated connection_config on the cold path.
+            if not preferred and not active:
+                if not (needs_probe and waiting_for_direct()):
+                    continue
+            if not preferred and getattr(coordinator.entry, "options", {}).get("direct_enabled") is False:
                 continue
             candidate = coordinator._new_client()
             _LOGGER.debug("WHAT %s: preparing %s replacement", coordinator.entry.unique_id,
@@ -322,10 +363,6 @@ async def watch_mqtt(coordinator):
                 await candidate.close()
                 candidate = None
                 # Existing route remains active; the next announcement retries setup.
-    except Exception:
-        _LOGGER.exception(
-            "WHAT MQTT transport stopped; direct connection remains available. Check the Home Assistant MQTT integration and reload WHAT",
-        )
     finally:
         unsubscribe()
         if candidate:

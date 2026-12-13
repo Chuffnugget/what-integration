@@ -36,14 +36,14 @@ class IcueLight(IcueEntity, LightEntity):
         self._attr_entity_registry_enabled_default = led is None
     @property
     def channels(self):
-        rows = (self.device or {}).get("leds", [])
-        values = [row["rgb"] for row in rows if (self.led is None or row["id"] == self.led) and row["rgb"] is not None]
-        return tuple(round(sum(v[i] for v in values) / len(values)) for i in range(3)) if values else None
+        return self.coordinator.icue_index.colors.get(self.icue_id, {}).get(self.led)
+    observed_value = channels
     @property
     def available(self):
         return (
             super().available
-            and (self.led is None or any(row["id"] == self.led for row in self.device["leds"]))
+            and bool(self.device["leds"])
+            and self.led in self.coordinator.icue_index.colors[self.icue_id]
         )
     @property
     def is_on(self):

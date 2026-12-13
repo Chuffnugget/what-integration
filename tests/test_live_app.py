@@ -11,6 +11,7 @@ from pathlib import Path
 import ssl
 import subprocess
 import struct
+import tempfile
 import time
 
 import aiohttp
@@ -80,10 +81,25 @@ class SharedMemoryFixture:
         self.k.CloseHandle(self.mutex)
 
 
+def wait_for_listener(process, profile):
+    settings_path = profile / 'test-settings.yaml'
+    for _ in range(150):
+        assert process.poll() is None, 'Test WHAT exited before opening its listener'
+        settings = yaml.safe_load(settings_path.read_text(encoding='utf-8'))['settings']
+        if settings.get('port') and settings.get('test_token') and (profile / 'test-certificate.pem').is_file():
+            return settings
+        time.sleep(.1)
+    pytest.fail('Test WHAT did not publish a bound port in its isolated profile')
+
+
 @pytest.fixture(scope='module')
 def live_app():
-    profile = Path(PROFILE).resolve()
-    profile.mkdir(parents=True, exist_ok=True)
+    parent = Path(PROFILE).resolve()
+    parent.mkdir(parents=True, exist_ok=True)
+    profile = Path(tempfile.mkdtemp(prefix='live-app-', dir=parent))
+    settings_path = profile / 'test-settings.yaml'
+    config = {'format': 'WHAT settings', 'version': 1, 'settings': {'port': 0}}
+    settings_path.write_text(yaml.safe_dump(config), encoding='utf-8')
     flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
     source = SharedMemoryFixture()
     with (profile / 'stderr.txt').open('w') as log:
@@ -93,17 +109,10 @@ def live_app():
             creationflags=flags,
         )
         try:
-            for _ in range(100):
-                if proc.poll() is not None:
-                    pytest.fail('Qt app exited: ' + (profile / 'stderr.txt').read_text())
-                if (profile / 'test-certificate.pem').exists() and (profile / 'test-settings.yaml').exists():
-                    break
-                time.sleep(.1)
-            time.sleep(.5)
-            settings = yaml.safe_load((profile / 'test-settings.yaml').read_text(encoding='utf-8'))['settings']
+            settings = wait_for_listener(proc, profile)
             token = settings['test_token']
             der = ssl.PEM_cert_to_DER_cert((profile / 'test-certificate.pem').read_text())
-            yield token, hashlib.sha256(der).hexdigest(), settings['device_id'], source
+            yield token, hashlib.sha256(der).hexdigest(), settings['device_id'], source, settings['port']
         finally:
             proc.terminate()
             proc.wait(timeout=10)
@@ -111,7 +120,7 @@ def live_app():
 
 
 def test_desktop_negotiation_with_compiled_app(live_app):
-    token, pin, identity, _ = live_app
+    token, pin, identity, _, port = live_app
 
     class DesktopSession:
         def __init__(self, ws):
@@ -127,7 +136,7 @@ def test_desktop_negotiation_with_compiled_app(live_app):
 
     async def run():
         async with aiohttp.ClientSession() as session:
-            client = WhatClient(session, '127.0.0.1', 18765, token, pin, identity)
+            client = WhatClient(session, '127.0.0.1', port, token, pin, identity)
             client.desktop_factory = DesktopSession
             try:
                 async with asyncio.timeout(12):
@@ -148,11 +157,11 @@ def test_desktop_negotiation_with_compiled_app(live_app):
 
 
 def test_live_ui_feedback(live_app):
-    token, pin, identity, _ = live_app
+    token, pin, identity, _, port = live_app
     async def run():
         answered = asyncio.Event()
         async with aiohttp.ClientSession() as session:
-            client = WhatClient(session, '127.0.0.1', 18765, token, pin, identity)
+            client = WhatClient(session, '127.0.0.1', port, token, pin, identity)
             def lookup(keys):
                 assert keys == []
                 answered.set()
@@ -172,10 +181,10 @@ def test_live_ui_feedback(live_app):
 
 
 def test_live_valid_and_reconnect(live_app):
-    token, pin, identity, _ = live_app
+    token, pin, identity, _, port = live_app
     async def run():
         async with aiohttp.ClientSession() as session:
-            client = WhatClient(session, '127.0.0.1', 18765, token, pin)
+            client = WhatClient(session, '127.0.0.1', port, token, pin)
             hello, data = await client.connect()
             assert hello['device_id'] == identity
             if os.getenv('WHAT_EXPECTED_VERSION'):
@@ -201,11 +210,28 @@ def test_live_valid_and_reconnect(live_app):
     asyncio.run(run())
 
 
-def test_live_commands_require_windows_permission(live_app):
-    token, pin, identity, _ = live_app
+def test_live_voicemeeter_defaults_to_private(live_app):
+    token, pin, identity, _, port = live_app
+
     async def run():
         async with aiohttp.ClientSession() as session:
-            client = WhatClient(session, '127.0.0.1', 18765, token, pin)
+            client = WhatClient(session, '127.0.0.1', port, token, pin, identity)
+            try:
+                _, data = await client.connect()
+                mixer = data["voicemeeter"]
+                assert not any(mixer[flag] for flag in ("enabled", "connected", "control_enabled", "cloud"))
+                assert not mixer.get("channels") and all(row["source"] != "voicemeeter" for row in data["sensors"])
+            finally:
+                await client.close()
+
+    asyncio.run(run())
+
+
+def test_live_commands_require_windows_permission(live_app):
+    token, pin, identity, _, port = live_app
+    async def run():
+        async with aiohttp.ClientSession() as session:
+            client = WhatClient(session, '127.0.0.1', port, token, pin)
             hello, data = await client.connect()
             assert hello['commands_v1'] is True
             assert not data['controls']['permissions']['media']
@@ -246,41 +272,41 @@ def test_live_commands_require_windows_permission(live_app):
 
 
 def test_live_bad_token(live_app):
-    _, pin, _, _ = live_app
+    _, pin, _, _, port = live_app
     async def run():
         async with aiohttp.ClientSession() as session:
-            client = WhatClient(session, '127.0.0.1', 18765, '0' * 64, pin)
+            client = WhatClient(session, '127.0.0.1', port, '0' * 64, pin)
             with pytest.raises(AuthenticationError):
                 await client.connect()
     asyncio.run(run())
 
 
 def test_live_bad_fingerprint(live_app):
-    token, _, _, _ = live_app
+    token, _, _, _, port = live_app
     async def run():
         async with aiohttp.ClientSession() as session:
-            client = WhatClient(session, '127.0.0.1', 18765, token, '00' * 32)
+            client = WhatClient(session, '127.0.0.1', port, token, '00' * 32)
             with pytest.raises(aiohttp.ServerFingerprintMismatch):
                 await client.connect()
     asyncio.run(run())
 
 
 def test_live_wrong_device(live_app):
-    token, pin, _, _ = live_app
+    token, pin, _, _, port = live_app
     async def run():
         async with aiohttp.ClientSession() as session:
-            client = WhatClient(session, '127.0.0.1', 18765, token, pin, device_id='different-pc')
+            client = WhatClient(session, '127.0.0.1', port, token, pin, device_id='different-pc')
             with pytest.raises(ProtocolError):
                 await client.connect()
     asyncio.run(run())
 
 
 def test_live_concurrent_clients(live_app):
-    token, pin, identity, _ = live_app
+    token, pin, identity, _, port = live_app
     async def run():
         async with aiohttp.ClientSession() as session:
-            a = WhatClient(session, '127.0.0.1', 18765, token, pin)
-            b = WhatClient(session, '127.0.0.1', 18765, token, pin)
+            a = WhatClient(session, '127.0.0.1', port, token, pin)
+            b = WhatClient(session, '127.0.0.1', port, token, pin)
             try:
                 result = await asyncio.gather(a.connect(), b.connect())
                 assert all(hello['device_id'] == identity for hello, _ in result)
@@ -291,10 +317,10 @@ def test_live_concurrent_clients(live_app):
 
 
 def test_live_source_loss_stale_and_recovery(live_app):
-    token, pin, _, source = live_app
+    token, pin, _, source, port = live_app
     async def run():
         async with aiohttp.ClientSession() as session:
-            client = WhatClient(session, '127.0.0.1', 18765, token, pin)
+            client = WhatClient(session, '127.0.0.1', port, token, pin)
             await client.connect()
             async def until(predicate):
                 async with asyncio.timeout(8):
@@ -326,7 +352,7 @@ def test_live_windows_only_no_hwinfo_mapping(tmp_path):
     profile.mkdir()
     (profile / "test-settings.yaml").write_text(
         yaml.safe_dump({"format": "WHAT settings", "version": 1, "settings": {
-            "port": 18766, "license": "pro", "sample_seconds": 1,
+            "port": 0, "license": "pro", "sample_seconds": 1,
             "publish_seconds": 1, "sources/hwinfo": False,
         }}),
         encoding="utf-8",
@@ -338,20 +364,14 @@ def test_live_windows_only_no_hwinfo_mapping(tmp_path):
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
         try:
-            for _ in range(100):
-                if (profile / "test-certificate.pem").exists():
-                    break
-                assert proc.poll() is None
-                time.sleep(.1)
-            time.sleep(1)
-            settings = yaml.safe_load((profile / "test-settings.yaml").read_text(encoding="utf-8"))["settings"]
+            settings = wait_for_listener(proc, profile)
             der = ssl.PEM_cert_to_DER_cert((profile / "test-certificate.pem").read_text())
             async def run():
                 async with aiohttp.ClientSession() as session:
                     client = WhatClient(
                         session,
                         "127.0.0.1",
-                        18766,
+                        settings['port'],
                         settings["test_token"],
                         hashlib.sha256(der).hexdigest(),
                     )
@@ -377,18 +397,14 @@ def test_live_windows_only_no_hwinfo_mapping(tmp_path):
 
 def test_live_app_settings_survive_process_handoff(tmp_path):
     """Two test-mode processes exercise the actual startup wait and YAML persistence."""
-    import socket
     import contextlib
 
-    with socket.socket() as probe:
-        probe.bind(('127.0.0.1', 0))
-        port = probe.getsockname()[1]
     profile = tmp_path / 'handoff'
     profile.mkdir()
     settings_path = profile / 'test-settings.yaml'
     settings_path.write_text(yaml.safe_dump({
         'format': 'WHAT settings', 'version': 1,
-        'settings': {'port': port, 'controls/what': True, 'sources/hwinfo': False,
+        'settings': {'port': 0, 'controls/what': True, 'sources/hwinfo': False,
                      'modules/windows/enabled': False, 'publish_seconds': 1},
     }), encoding='utf-8')
     processes = []
@@ -406,9 +422,9 @@ def test_live_app_settings_survive_process_handoff(tmp_path):
                                 assert process.poll() is None, 'Test WHAT exited before connecting'
                                 if (profile / 'test-certificate.pem').exists():
                                     settings = yaml.safe_load(settings_path.read_text(encoding='utf-8'))['settings']
-                                    if 'test_token' in settings:
+                                    if settings.get('port') and settings.get('test_token'):
                                         der = ssl.PEM_cert_to_DER_cert((profile / 'test-certificate.pem').read_text())
-                                        client = WhatClient(session, '127.0.0.1', port, settings['test_token'],
+                                        client = WhatClient(session, '127.0.0.1', settings['port'], settings['test_token'],
                                                             hashlib.sha256(der).hexdigest())
                                         try:
                                             _, data = await client.connect()

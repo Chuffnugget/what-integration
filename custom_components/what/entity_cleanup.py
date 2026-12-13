@@ -5,7 +5,8 @@ from .device_groups import DIAGNOSTICS
 def selection_is_fresh(coordinator):
     data = coordinator.data or {}
     received = getattr(coordinator, "last_snapshot_received", None)
-    return (coordinator.last_update_success and "selected_sensor_ids" in data
+    return (not getattr(coordinator, "_stopping", False) and not getattr(coordinator, "_route_closing", False)
+            and coordinator.last_update_success and "selected_sensor_ids" in data
             and received is not None and time.monotonic() - received <= 60)
 
 

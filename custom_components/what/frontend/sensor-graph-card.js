@@ -116,40 +116,112 @@ export function sensorSuggestions(hass) {
     }));
 }
 
+function graphUnit(attributes) {
+  const unit = attributes?.unit_of_measurement ?? '';
+  return attributes?.device_class === 'temperature_delta' ? 'Δ' + unit : unit;
+}
+
+const temperatureUnits = new Set(['°C', '°F', 'K', 'Δ°C', 'Δ°F', 'ΔK']);
+function convertSample(value, from, to) {
+  if (value === null || from === to) return value;
+  if (!temperatureUnits.has(from) || !temperatureUnits.has(to) || from.startsWith('Δ') !== to.startsWith('Δ')) return null;
+  let celsius = value;
+  if (from.endsWith('°F')) celsius = (value - (from === '°F' ? 32 : 0)) / 1.8;
+  if (from === 'K') celsius -= 273.15;
+  let result = celsius;
+  if (to.endsWith('°F')) result = celsius * 1.8 + (to === '°F' ? 32 : 0);
+  if (to === 'K') result += 273.15;
+  return Number.isFinite(result) ? result : null;
+}
+
+// Only converted samples need the original reading. A later page can restore
+// the old unit, in which case an incompatible reading is no longer a gap.
+function changeUnit(point, from, to) {
+  if (point.v === null && !point.source) return;
+  const source = point.source ?? { value: point.v, unit: from };
+  point.v = convertSample(source.value, source.unit, to);
+  point.source = source.unit === to ? undefined : source;
+}
+
 // Keep the first, lowest, highest and last sample in each time bucket. This
 // bounds DOM/path work without averaging away short temperature or load peaks.
 // Preserve a gap marker even when it falls between samples in the same bucket.
-export function compactPoints(points, start, end, bucketMs) {
-  const ordered = [...new Map(points.filter(p => Number.isFinite(p.t) && p.t <= end)
-    .map(p => [p.t, { t: p.t, v: numericState(p.v) }])).values()].sort((a, b) => a.t - b.t);
-  const visible = ordered.filter(p => p.t >= start);
-  const previous = ordered.findLast(p => p.t < start);
-  if (previous) visible.unshift({ ...previous, t: start });
-  const buckets = new Map();
-  for (const point of visible) {
-    const key = Math.floor(point.t / bucketMs);
-    const bucket = buckets.get(key) ?? [];
-    bucket.push(point);
-    buckets.set(key, bucket);
+export function compactPoints(points, start, end, bucketMs, preserveSampleTime = false) {
+  let ordered = points;
+  let last = -Infinity;
+  for (const p of points) {
+    if (!Number.isFinite(p.t)) continue;
+    if (p.t < last) {
+      ordered = points.filter(p => Number.isFinite(p.t)).sort((a, b) => a.t - b.t);
+      break;
+    }
+    last = p.t;
   }
   const result = [];
-  for (const bucket of buckets.values()) {
-    const valid = bucket.filter(p => p.v !== null);
-    const keep = new Set([bucket[0], bucket.at(-1)]);
-    if (valid.length) {
-      keep.add(valid.reduce((a, b) => a.v <= b.v ? a : b));
-      keep.add(valid.reduce((a, b) => a.v >= b.v ? a : b));
+  const bucket = [];
+  let active, minimum, maximum, mixed = false;
+  const flush = () => {
+    if (!bucket.length) return;
+    const indices = new Set([0, minimum, maximum, bucket.length - 1]);
+    // A page boundary can bisect a bucket during a unit change. Keep the
+    // extrema of the displaced unit too, or a temporary gap discards its
+    // peaks before the next page can restore them. Keep this bounded even
+    // for a sensor that changes its unit on every sample.
+    if (mixed) {
+      const displaced = bucket.findLast(p => p.v === null && p.source).source.unit;
+      let low, high;
+      for (let i = 0; i < bucket.length; i++) {
+        const raw = bucket[i].source;
+        if (!raw || raw.unit !== displaced) continue;
+        if (low === undefined || raw.value < bucket[low].source.value) low = i;
+        if (high === undefined || raw.value > bucket[high].source.value) high = i;
+      }
+      indices.add(low);
+      indices.add(high);
     }
-    const selected = [...keep].sort((a, b) => a.t - b.t);
-    let previousIndex = -1;
-    for (const point of selected) {
-      const index = bucket.indexOf(point);
-      const gap = bucket.slice(previousIndex + 1, index).find(p => p.v === null);
+    const keep = [...indices]
+      .filter(i => i !== undefined).sort((a, b) => a - b);
+    let next = 0;
+    for (const index of keep) {
+      let gap;
+      for (let i = next; i < index; i++) {
+        if (bucket[i].v !== null) continue;
+        gap ??= bucket[i];
+        // An actual unavailable sample stays a gap in every unit.
+        if (!bucket[i].source) { gap = bucket[i]; break; }
+      }
       if (gap) result.push(gap);
-      result.push(point);
-      previousIndex = index;
+      result.push(bucket[index]);
+      next = index + 1;
     }
+    bucket.length = 0;
+    minimum = maximum = undefined;
+    mixed = false;
+  };
+  const add = point => {
+    const key = Math.floor(point.t / bucketMs);
+    if (key !== active) { flush(); active = key; }
+    if (point.v !== null) {
+      if (minimum === undefined || point.v < bucket[minimum].v) minimum = bucket.length;
+      if (maximum === undefined || point.v > bucket[maximum].v) maximum = bucket.length;
+    } else if (point.source) mixed = true;
+    bucket.push(point);
+  };
+  let previous;
+  const copy = (p, t) => p.source ? { t, v: numericState(p.v), source: p.source } : { t, v: numericState(p.v) };
+  const carry = p => add(copy(p, preserveSampleTime ? p.t : start));
+  for (let i = 0; i < ordered.length; i++) {
+    const p = ordered[i];
+    if (!Number.isFinite(p.t) || p.t > end || ordered[i + 1]?.t === p.t) continue;
+    if (p.t < start) { previous = p; continue; }
+    if (previous) {
+      if (p.t > start) carry(previous);
+      previous = undefined;
+    }
+    add(copy(p, p.t));
   }
+  if (previous) carry(previous);
+  flush();
   return result;
 }
 
@@ -163,6 +235,16 @@ function svgElement(tag, attributes = {}) {
   const el = document.createElementNS(SVG, tag);
   for (const [key, value] of Object.entries(attributes)) el.setAttribute(key, value);
   return el;
+}
+
+function firstAtOrAfter(points, timestamp) {
+  let low = 0, high = points.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (points[mid].t < timestamp) low = mid + 1;
+    else high = mid;
+  }
+  return low;
 }
 
 const STYLE = `
@@ -209,6 +291,8 @@ class WhatSensorGraphCard extends HTMLElement {
     this.attachShadow({ mode: 'open' });
     this._id = ++cardSequence;
     this._series = new Map();
+    this._seriesUnits = new Map();
+    this._views = new Map();
     this._generation = 0;
     this._onVisibility = () => this._schedule();
   }
@@ -226,12 +310,14 @@ class WhatSensorGraphCard extends HTMLElement {
     clearTimeout(this._ageTimer);
     this._paintTimer = null;
     const selected = new Set(this._historyEntities());
+    for (const id of this._seriesUnits.keys()) if (!selected.has(id)) this._seriesUnits.delete(id);
     for (const id of this._series.keys()) if (!selected.has(id)) this._series.delete(id);
     if (reload) {
       ++this._generation;
-      this._cancelHistory?.();
-      this._pending = null;
+      this._failures = 0;
+      this._views.clear();
       this._lastHistory = 0;
+      this._historySpan = 0;
       this._nextHistory = 0;
       this._historyError = false;
     } else if (intervalChanged) {
@@ -245,6 +331,7 @@ class WhatSensorGraphCard extends HTMLElement {
   }
   set hass(hass) {
     this._hass = hass;
+    this._checkHistoryConnection();
     if (!this._active()) return;
     if (this._capture()) this._queuePaint();
     if (this._historyEntities().length && !this._nextHistory) this._schedule();
@@ -274,8 +361,6 @@ class WhatSensorGraphCard extends HTMLElement {
     clearTimeout(this._ageTimer);
     this._paintTimer = null;
     ++this._generation;
-    this._cancelHistory?.();
-    this._pending = null;
     this._nextHistory = 0;
   }
   _active() { return this.isConnected && this._inView && !document.hidden && this._hass && this._config; }
@@ -335,32 +420,83 @@ class WhatSensorGraphCard extends HTMLElement {
     const signature = JSON.stringify([this._hostname(), this._hass.locale, lastSeenId,
       this._hass.states[lastSeenId]?.state, ...this._entities().map(id => {
       const state = this._hass.states[id];
-      return [id, state?.state, state?.last_updated, state?.attributes?.unit_of_measurement, state?.attributes?.friendly_name];
+      return [id, state?.state, state?.last_updated, graphUnit(state?.attributes), state?.attributes?.friendly_name];
     })]);
     if (signature === this._signature) return false;
     this._signature = signature;
     const now = Date.now();
-    for (const id of this._historyEntities()) {
-      const state = this._hass.states[id];
-      const v = numericState(state?.state);
-      const points = this._series.get(id) ?? [];
-      const t = Math.min(now, Date.parse(state?.last_updated) || now);
-      if (!points.length || points.at(-1).v !== v) points.push({ t, v });
-      // Accumulate cheap live samples between paints. Do not sort an entire
-      // history on every state event; the visible display is rate limited.
-      const limit = Math.ceil(this._config.hours_to_show * this._config.points_per_hour) * 7 + 16;
-      this._series.set(id, points.length > limit ? this._compact(points, now) : points);
-    }
+    for (const id of this._historyEntities()) this._captureReading(id, now);
     return true;
   }
-  _compact(points, now) {
-    return compactPoints(points, now - this._config.hours_to_show * 3600000, now,
-      3600000 / this._config.points_per_hour);
+  _setSeriesUnit(id, unit) {
+    const previous = this._seriesUnits.get(id);
+    if (previous === unit) return;
+    if (previous !== undefined) {
+      for (const point of this._series.get(id) ?? []) changeUnit(point, previous, unit);
+      this._views.delete(id);
+    }
+    this._seriesUnits.set(id, unit);
+  }
+  _captureReading(id, now) {
+    const state = this._hass.states[id];
+    const v = numericState(state?.state);
+    const points = this._series.get(id) ?? [];
+    if (v !== null || state?.attributes?.unit_of_measurement) this._setSeriesUnit(id, graphUnit(state.attributes));
+    const updated = Date.parse(state?.last_updated);
+    const t = Math.min(now, Number.isFinite(updated) ? updated : now);
+    // A new timestamp matters even for a constant value. On resume, Recorder
+    // may omit this sensor or return only an older intermediate reading.
+    if (points.at(-1)?.v === v && (!Number.isFinite(updated) || t <= points.at(-1).t)) return;
+    const bucketMs = 3600000 / this._config.points_per_hour;
+    const bucketStart = Math.floor(t / bucketMs) * bucketMs;
+    let index = points.length;
+    while (index && points[index - 1].t >= bucketStart) index--;
+    const tail = points.splice(index);
+    tail.push({ t, v });
+    for (const p of compactPoints(tail, -Infinity, now, bucketMs)) points.push(p);
+    this._series.set(id, points);
+    this._views.delete(id);
+  }
+  _view(id, start, end) {
+    let cached = this._views.get(id);
+    if (cached?.end === end) return cached;
+    const points = this._series.get(id) ?? [];
+    // Clamp only the displayed copy. Retain the real sample time so a later
+    // history request can distinguish a carried value from fresh evidence.
+    let expired = 0;
+    while (expired < points.length && points[expired].t < start) expired++;
+    if (expired) points.splice(0, points[expired]?.t === start ? expired : expired - 1);
+    const visible = points[0]?.t < start ? [{ ...points[0], t: start }, ...points.slice(1)] : points;
+    let low = Infinity, high = -Infinity;
+    for (const p of points) if (p.v !== null) { low = Math.min(low, p.v); high = Math.max(high, p.v); }
+    cached = { end, points: visible, low, high };
+    this._views.set(id, cached);
+    return cached;
   }
   _queuePaint() {
     if (!this._active() || this._paintTimer) return;
     const delay = Math.max(0, this._config.update_interval * 1000 - (Date.now() - (this._paintedAt ?? 0)));
     this._paintTimer = setTimeout(() => { this._paintTimer = null; if (this._active()) this._paint(); }, delay);
+  }
+  _checkHistoryConnection() {
+    const connection = this._hass?.connection;
+    if (!connection) return;
+    const transport = connection.socket || connection;
+    if (this._historyTransport && transport !== this._historyTransport) {
+      ++this._generation;
+      this._pending = null;
+      this._nextHistory = 0;
+      this._failures = 0;
+      if (connection !== this._historyConnection) {
+        this._series.clear();
+        this._seriesUnits.clear();
+        this._views.clear();
+        this._signature = '';
+        this._lastHistory = 0;
+      }
+    }
+    this._historyConnection = connection;
+    this._historyTransport = transport;
   }
   _schedule() {
     clearTimeout(this._timer);
@@ -369,6 +505,7 @@ class WhatSensorGraphCard extends HTMLElement {
       clearTimeout(this._ageTimer); this._ageTimer = null;
       return;
     }
+    this._checkHistoryConnection();
     this._capture();
     this._queuePaint();
     if (!this._historyEntities().length) return;
@@ -378,45 +515,150 @@ class WhatSensorGraphCard extends HTMLElement {
     this._timer = setTimeout(() => this._schedule(), this._config.history_interval * 1000);
   }
   async _loadHistory() {
+    if (this._pending != null || this._hass.connection?.connected === false) return;
     const generation = this._generation;
     const now = Date.now();
     const ids = this._historyEntities();
-    const start = Math.max(now - this._config.hours_to_show * 3600000, (this._lastHistory || 0) - 1000);
+    const duration = this._config.hours_to_show * 3600000, windowStart = now - duration;
+    let start = Math.max(windowStart, (this._lastHistory || 0) - 1000);
+    // Recorder has a time-range API, with no row limit. Bound every request to
+    // one hour and three entity-hours total. Sample the density of every new history
+    // first and adapt subsequent windows to roughly 8,000 raw rows across all slots.
+    const maxSpan = Math.min(3600000, 10800000 / ids.length);
+    let span = this._historySpan || 60000;
     this._nextHistory = now + this._config.history_interval * 1000;
-    this._pending = generation;
-    let deadline;
-    const timeout = new Promise((_, reject) => {
-      this._cancelHistory = () => reject(new Error('History request cancelled'));
-      deadline = setTimeout(() => reject(new Error('History request timed out')), 30000);
-    });
-    try {
-      const response = await Promise.race([timeout, this._hass.callWS({
-        type: 'history/history_during_period', start_time: new Date(start).toISOString(),
-        end_time: new Date(now).toISOString(), entity_ids: ids,
-        include_start_time_state: true, significant_changes_only: false,
-        minimal_response: true, no_attributes: true,
-      })]);
-      if (generation !== this._generation || !this.isConnected) return;
-      for (const id of ids) {
-        const samples = (Array.isArray(response?.[id]) ? response[id] : []).map(row => ({
-          t: Number(row.lu ?? row.lc) * 1000, v: numericState(row.s),
-        }));
-        // Live samples win when the same instant arrives through both routes.
-        this._series.set(id, this._compact([...samples, ...(this._series.get(id) ?? [])], Date.now()));
-      }
-      this._lastHistory = now;
-      this._historyError = false;
-    } catch (_) {
-      if (generation !== this._generation) return;
+    const request = this._pending = {};
+    let failed = false;
+    const markFailure = () => {
+      if (failed || generation !== this._generation) return;
+      failed = true;
       this._historyError = true;
+      this._failures = Math.min((this._failures || 0) + 1, 6);
+      const delay = this._config.history_interval * 1000 * 2 ** (this._failures - 1);
+      this._nextHistory = Date.now() + Math.max(this._config.history_interval * 1000, Math.min(delay, 900000));
+      this._queuePaint();
+    };
+    // callWS cannot cancel a recorder query. Keep its slot until the underlying
+    // request settles, including across config edits and DOM detach/reattach.
+    let deadline;
+    const current = () => generation === this._generation && this._active();
+    try {
+      while (start < now && current()) {
+        const end = Math.min(now, start + span);
+        const expired = this._lastHistory && this._lastHistory < windowStart;
+        deadline = setTimeout(markFailure, 30000);
+        const response = await this._hass.callWS({
+          type: 'history/history_during_period', start_time: new Date(start).toISOString(),
+          end_time: new Date(end).toISOString(), entity_ids: ids,
+          include_start_time_state: !this._lastHistory || expired, significant_changes_only: false,
+          minimal_response: false, no_attributes: false,
+        });
+        clearTimeout(deadline);
+        let count = 0;
+        for (const id of ids) {
+          if (!current()) return;
+          if (expired) {
+            // Only replace the old boundary once the new request succeeds.
+            // Preserve any live updates received inside the current window.
+            const points = this._series.get(id);
+            if (points) points.splice(0, firstAtOrAfter(points, windowStart));
+            this._views.delete(id);
+            // An unchanged live value can predate the whole window, especially
+            // for sensors excluded from Recorder. Seed it at its real timestamp
+            // as on a fresh load so a newer recorded gap still takes precedence.
+            if (!points?.length && this._hass.states[id]) this._captureReading(id, now);
+          }
+          const history = response?.[id];
+          if (!Array.isArray(history) || !history.length) continue;
+          count += history.length;
+          await this._mergeHistory(id, history, start, end, windowStart, current);
+        }
+        if (!current()) return;
+        span = Math.min(maxSpan, Math.max(1000, Math.floor((end - start) * Math.min(4, 8192 / Math.max(1, count)))));
+        this._historySpan = span;
+        this._lastHistory = start = end;
+        if (!failed) {
+          this._historyError = false;
+          this._failures = 0;
+        }
+        if (end < now) {
+          if (failed) return;
+          this._queuePaint();
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+      }
+      if (!current()) return;
+      this._historyError = false;
+      this._failures = 0;
+    } catch (_) {
+      markFailure();
     } finally {
       clearTimeout(deadline);
-      if (generation === this._generation) {
+      if (this._pending === request) {
         this._pending = null;
-        this._cancelHistory = null;
-        this._queuePaint();
+        if (!failed && generation === this._generation && start < now) this._nextHistory = 0;
+        if (failed && this._historyError && current()) {
+          clearTimeout(this._timer);
+          this._timer = setTimeout(() => this._schedule(), Math.max(0, this._nextHistory - Date.now()));
+        }
+        if (generation !== this._generation && this._active()) this._schedule();
+        else this._queuePaint();
       }
     }
+  }
+  async _mergeHistory(id, rows, start, end, windowStart, current) {
+    const bucket = 3600000 / this._config.points_per_hour;
+    const samples = [];
+    // A disconnected entity may have no current unit. Use the newest recorded
+    // unit until a live sample arrives. Unknown conversions become graph gaps.
+    const live = this._hass?.states[id];
+    if (numericState(live?.state) !== null || live?.attributes?.unit_of_measurement) {
+      this._setSeriesUnit(id, graphUnit(live.attributes));
+    } else {
+      // A page of gaps has no unit. A numeric unitless sample does. Older
+      // overlapping pages must not undo the newest recorded unit.
+      const sample = rows.findLast(row => numericState(row.s) !== null &&
+        Number.isFinite(Number(row.lu ?? row.lc)) && Number(row.lu ?? row.lc) * 1000 <= end);
+      if (sample && graphUnit(sample.a) !== this._seriesUnits.get(id)) {
+        const newest = this._series.get(id)?.findLast(point => point.v !== null);
+        if (!newest || Number(sample.lu ?? sample.lc) * 1000 >= newest.t) this._setSeriesUnit(id, graphUnit(sample.a));
+      }
+    }
+    const unit = this._seriesUnits.get(id);
+    // A sudden burst can exceed the estimated response size. Process it in
+    // pieces, preserving first/last, spikes and gaps before releasing the raw rows.
+    for (let offset = 0; offset < rows.length; offset += 2048) {
+      if (offset) {
+        if (globalThis.scheduler?.yield) await globalThis.scheduler.yield();
+        else await new Promise(resolve => setTimeout(resolve, 0));
+        if (!current()) return;
+      }
+      const chunk = rows.slice(offset, offset + 2048).map(row => {
+        const point = { t: Number(row.lu ?? row.lc) * 1000, v: numericState(row.s) };
+        const from = graphUnit(row.a);
+        if (from !== unit) changeUnit(point, from, unit);
+        return point;
+      });
+      for (const p of compactPoints(chunk, -Infinity, end, bucket)) samples.push(p);
+    }
+    const points = this._series.get(id) ?? [];
+    // _capture may have received a new unit while processing a large response.
+    const currentUnit = this._seriesUnits.get(id) ?? unit;
+    if (currentUnit !== undefined) this._seriesUnits.set(id, currentUnit);
+    if (currentUnit !== unit) {
+      for (const sample of samples) changeUnit(sample, unit, currentUnit);
+    }
+    const cutoff = Math.floor(start / bucket) * bucket;
+    // Recorder's start state and a constant live reading can both precede
+    // the first bucket. Compare their real timestamps before _view clips them.
+    const first = cutoff <= windowStart ? 0 : firstAtOrAfter(points, cutoff);
+    const last = firstAtOrAfter(points, (Math.floor(end / bucket) + 1) * bucket);
+    // The existing live points win duplicate timestamps. Include both edge
+    // buckets when merging, even if they span two successive recorder requests.
+    const boundary = Math.max(windowStart, cutoff);
+    const retained = compactPoints(samples.concat(points.slice(first, last)), boundary, Math.max(end, Date.now()), bucket, true);
+    this._series.set(id, points.slice(0, first).concat(retained, points.slice(last)));
+    this._views.delete(id);
   }
   _build() {
     const c = this._config;
@@ -476,7 +718,11 @@ class WhatSensorGraphCard extends HTMLElement {
   _paint() {
     if (!this._config || !this._tiles) return;
     this._paintedAt = Date.now();
-    const c = this._config, now = Date.now(), start = now - c.hours_to_show * 3600000;
+    const c = this._config;
+    // Move the viewport by one SVG pixel at a time. A text-only refresh can
+    // reuse every trace while a new sample invalidates just its own series.
+    const duration = c.hours_to_show * 3600000, pixel = duration / 600;
+    const now = Math.ceil(this._paintedAt / pixel) * pixel, start = now - duration;
     const values = c.slots.map(s => numericState(this._hass?.states[s.entity]?.state));
     const sourceUnits = c.slots.map(s => this._hass?.states[s.entity]?.attributes?.unit_of_measurement || '');
     const units = c.slots.map((s, i) => s.unit || sourceUnits[i]);
@@ -513,20 +759,28 @@ class WhatSensorGraphCard extends HTMLElement {
     this._messageDetail.textContent = offline ? 'Selected readings are unavailable.' : selected.length ? 'Waiting for current readings.' : 'Select a sensor for each slot in the card editor.';
     this._historyNote.hidden = !this._historyError || !graphEnabled;
     this._historyNote.textContent = this._historyError ? 'History unavailable. Live readings still update; retrying automatically.' : '';
+    // History can resolve a unit before a missing or offline entity reports it.
+    // Group by the samples' actual units, independently of custom tile labels.
+    const scaleKey = slot => c.scale === 'shared' ? ''
+      : this._seriesUnits.get(slot.entity) ?? graphUnit(this._hass?.states[slot.entity]?.attributes);
     const groups = new Map();
-    const series = c.slots.map(slot => this._compact(this._series.get(slot.entity) ?? [], now));
-    c.slots.forEach((slot, i) => { if (slot.entity && slot.graph) this._series.set(slot.entity, series[i]); });
+    const series = c.slots.map(slot => slot.graph && slot.entity ? this._view(slot.entity, start, now) : null);
     c.slots.forEach((slot, i) => {
-      if (!slot.graph) return;
-      const key = c.scale === 'shared' ? '' : sourceUnits[i];
+      if (!series[i]) return;
+      const key = scaleKey(slot);
       const range = groups.get(key) ?? [Infinity, -Infinity];
-      for (const p of series[i]) if (p.v !== null) { range[0] = Math.min(range[0], p.v); range[1] = Math.max(range[1], p.v); }
+      range[0] = Math.min(range[0], series[i].low);
+      range[1] = Math.max(range[1], series[i].high);
       groups.set(key, range);
     });
     c.slots.forEach((slot, i) => {
-      const { line, fill } = this._paths[i];
-      const range = groups.get(c.scale === 'shared' ? '' : sourceUnits[i]);
-      if (!slot.graph || !range || !Number.isFinite(range[0])) { line.setAttribute('d', ''); fill.setAttribute('d', ''); return; }
+      const path = this._paths[i], { line, fill } = path;
+      const range = groups.get(scaleKey(slot));
+      const extendsToNow = values[i] !== null;
+      if (path.view === series[i] && path.low === range?.[0] && path.high === range?.[1]
+          && path.extendsToNow === extendsToNow) return;
+      Object.assign(path, { view: series[i], low: range?.[0], high: range?.[1], extendsToNow });
+      if (!series[i] || !range || !Number.isFinite(range[0])) { line.setAttribute('d', ''); fill.setAttribute('d', ''); return; }
       // Normalise before subtracting: even two finite values can overflow when
       // their difference is computed (for example -1e308 and +1e308).
       const magnitude = Math.max(Math.abs(range[0]), Math.abs(range[1]), 1);
@@ -536,7 +790,7 @@ class WhatSensorGraphCard extends HTMLElement {
       const x = t => ((t - start) / (now - start) * 600).toFixed(2);
       const y = v => (94 - (v / magnitude - low) / (high - low) * 88).toFixed(2);
       const segments = []; let segment = [];
-      for (const point of series[i]) {
+      for (const point of series[i].points) {
         if (point.v === null) { if (segment.length) segments.push(segment); segment = []; }
         else segment.push(point);
       }

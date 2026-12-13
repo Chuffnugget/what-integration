@@ -48,7 +48,7 @@ class DesktopSocket:
 
 
 @pytest.mark.parametrize("transport", ["api", "mqtt"])
-async def test_negotiated_route_and_shutdown(flow_hass, paired_entry, transport):
+async def test_negotiated_route_and_shutdown(flow_hass, paired_entry, transport, monkeypatch):
     hass = flow_hass
     hass.states.async_set("sensor.desk", "21", {"unit_of_measurement":"°C"})
     hass.config_entries.async_update_entry(paired_entry, options={VIEW:["sensor.desk"]})
@@ -73,6 +73,18 @@ async def test_negotiated_route_and_shutdown(flow_hass, paired_entry, transport)
     assert sock.outgoing[2]["id"] == identifier
     assert sock.outgoing[2]["rows"][0]["state"] == "21"
     bridge = client.desktop_bridge
+    monkeypatch.setattr(bridge, "_chunks", lambda rows: ([row] for row in rows))
+    subscription = uuid.uuid4().hex
+    sock.push({"type": "desktop_request", "id": subscription, "op": "subscribe",
+               "bindings": [{"entity_id": "sensor.desk"}, {"entity_id": "sensor.unshared"}]})
+    sock.push(SNAPSHOT)
+    await client.receive_snapshot()
+    await hass.async_block_till_done()
+    first, last = [frame for frame in sock.outgoing if frame.get("id") == subscription]
+    assert first["type"] == "desktop_result" and first["snapshot_complete"] is False
+    assert first["rows"][0]["state"] == "21"
+    assert last["type"] == "desktop_states" and last["snapshot_complete"] is True
+    assert last["rows"][0]["available"] is False
     await client.close()
     assert bridge.closed and sock.close.await_count == 1
     assert not client.desktop_enabled and not client.desktop_active
@@ -111,7 +123,9 @@ async def test_paired_route_controls_thermostat_and_honours_revocation(flow_hass
         # The entry fixture only has transport options, as an existing untouched pairing would.
         row, = (await exchange("search", domain="climate"))["rows"]
         assert row["entity_id"] == entity_id
-        row, = (await exchange("subscribe", bindings=[binding]))["rows"]
+        initial = await exchange("subscribe", bindings=[binding])
+        assert initial["snapshot_complete"] is True
+        row, = initial["rows"]
         assert "climate.set_temperature" in {action["id"] for action in row["actions"]}
         change = {"binding": binding, "action": "climate.set_temperature", "data": {"temperature": 23}}
         assert (await exchange("action", **change))["ok"]

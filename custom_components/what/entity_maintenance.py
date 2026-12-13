@@ -21,6 +21,7 @@ class EntityMaintenance:
         self.task = None
         self.pending_request = None
         self.device_preview = None
+        self._session = object()
         self.state = {"status": "Not checked", "count": None, "entities": []}
         self._expiry = None
 
@@ -37,17 +38,27 @@ class EntityMaintenance:
             self._expiry.cancel()
             self._expiry = None
 
+    def _notify(self):
+        if not getattr(self.coordinator, "_stopping", False):
+            self.coordinator.async_update_listeners(only_context=self)
+
     def _expire(self):
         self._clear_previews()
         self.state = {"status": "Preview expired", "count": None, "entities": []}
-        self.coordinator.async_update_listeners()
+        self._notify()
 
     def _execute(self, operation, token=None):
         from homeassistant.helpers import entity_registry as er
 
+        if getattr(self.coordinator, "_stopping", False):
+            raise ValueError("fresh_selection_required")
         registry = er.async_get(self.coordinator.hass)
-        entries = er.async_entries_for_config_entry(registry, self.coordinator.entry.entry_id)
-        current = set(cleanup_candidates(self.coordinator, entries))
+        entries = list(er.async_entries_for_config_entry(registry, self.coordinator.entry.entry_id))
+        eligible = set(cleanup_candidates(self.coordinator, entries))
+        # Display IDs are mutable and may be reassigned between preview and
+        # confirmation. Keep the immutable registry identity and PC key too.
+        current = {entry.entity_id: (entry.id, entry.unique_id)
+                   for entry in entries if entry.entity_id in eligible}
         if operation == "preview":
             self._clear_previews()
             token = uuid.uuid4().hex
@@ -63,7 +74,7 @@ class EntityMaintenance:
         if preview is None or preview[0] <= time.monotonic():
             raise ValueError("preview_expired")
         # Recheck the selection and never expand the set that the user reviewed.
-        remove = current & preview[1]
+        remove = {name for name, identity in current.items() if preview[1].get(name) == identity}
         self._clear_previews()
         for entity_id in sorted(remove):
             registry.async_remove(entity_id)
@@ -80,12 +91,12 @@ class EntityMaintenance:
             raise HomeAssistantError(_ERRORS.get(str(err), "Cleanup could not be completed.")) from err
         if operation == "preview":
             self.device_preview = result["token"]
-        self.coordinator.async_update_listeners()
+        self._notify()
         if operation == "remove" and result["count"]:
             await self.coordinator.hass.config_entries.async_reload(self.coordinator.entry.entry_id)
 
     def receive(self, request):
-        if not isinstance(request, dict):
+        if getattr(self.coordinator, "_stopping", False) or not isinstance(request, dict):
             return
         identifier = request.get("id")
         if (not isinstance(identifier, str) or len(identifier) != 32
@@ -98,7 +109,7 @@ class EntityMaintenance:
         if len(self.seen) >= 128:
             self.seen.clear()
         self.seen.add(identifier)
-        self.task = self.coordinator.hass.async_create_task(self._run(dict(request)))
+        self.task = self.coordinator.hass.async_create_task(self._run(dict(request), self._session))
         self.task.add_done_callback(self._finished)
 
     def _finished(self, task):
@@ -110,13 +121,26 @@ class EntityMaintenance:
         if request:
             self.receive(request)
 
+    def disconnect(self):
+        """Never carry a PC request or review token across authenticated sessions."""
+        self._session = object()
+        self.pending_request = None
+        if self.previews:
+            self._expire()
+        elif self.coordinator.last_update_success and "selected_sensor_ids" in (self.coordinator.data or {}):
+            # The Preview button becomes unavailable even without a review to expire.
+            self._notify()
+
     def stop(self):
+        self._session = object()
         self.pending_request = None
         if self.task and not self.task.done():
             self.task.cancel()
         self._clear_previews()
 
-    async def _run(self, request):
+    async def _run(self, request, session):
+        if session is not self._session or getattr(self.coordinator, "_stopping", False):
+            return
         result = {"request_id": request["id"], "status": "error", "count": 0}
         try:
             token = request.get("token")
@@ -128,7 +152,7 @@ class EntityMaintenance:
         except Exception:
             result["message"] = "Cleanup failed. Check Home Assistant logs before trying again."
             _LOGGER.exception("WHAT entity cleanup failed")
-        self.coordinator.async_update_listeners()
+        self._notify()
         try:
             await self.coordinator.client.command("entity_cleanup_result", result)
         except (ConnectionError, TimeoutError, OSError) as err:

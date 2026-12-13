@@ -1,5 +1,19 @@
 {
+  "entity": {
+    "button": {
+      "flux_brighter": {"default": "mdi:brightness-7"},
+      "flux_dimmer": {"default": "mdi:brightness-5"},
+      "flux_warmer": {"default": "mdi:weather-sunset-down"},
+      "flux_cooler": {"default": "mdi:weather-sunset-up"},
+      "flux_toggle_disable": {"default": "mdi:timer-outline"},
+      "flux_toggle_darkroom": {"default": "mdi:lightbulb-night-outline"},
+      "flux_toggle_grayscale": {"default": "mdi:circle-half-full"}
+    }
+  },
   "services": {
+    "recorder_exclusions": {
+      "service": "mdi:database-minus-outline"
+    },
     "run_command": {
       "service": "mdi:console"
     }

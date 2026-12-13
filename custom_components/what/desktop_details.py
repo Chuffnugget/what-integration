@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import base64
 from datetime import timedelta
-from functools import partial
 from io import BytesIO
 
 from PIL import Image, ImageOps
@@ -54,28 +53,61 @@ def _image_preview(image):
             output = BytesIO()
             content_type = "image/png" if pixels.mode == "RGBA" else "image/jpeg"
             pixels.save(output, format=formats[content_type])
-    except (OSError, ValueError, Image.DecompressionBombError) as err:
+    except DesktopError:
+        raise
+    except Image.DecompressionBombError as err:
+        raise DesktopError("The image exceeds the preview resolution limit.") from err
+    except (OSError, ValueError) as err:
         raise DesktopError("The image could not be decoded.") from err
     if output.tell() > 240_000:
         raise DesktopError("The image exceeds the preview size limit.")
     return {"image": f"data:{content_type};base64," + base64.b64encode(output.getvalue()).decode("ascii")}
 
 
-async def detail(hass, state, kind):
-    entity_id = state.entity_id
-    if kind == "history":
-        from homeassistant.components.recorder import get_instance, history
+def _history_points(hass, entity_id):
+    """Read the chart samples and their recorded units on the recorder worker."""
+    from homeassistant.components.recorder import history
 
-        now = dt_util.utcnow()
-        records = await get_instance(hass).async_add_executor_job(partial(
-            history.get_significant_states, hass, now - timedelta(hours=1), now, [entity_id],
-            significant_changes_only=False, no_attributes=True,
-        ))
-        values = records.get(entity_id, [])
-        # Evenly sample the entire interval and keep its final observation.
-        samples = [values[i * (len(values) - 1) // 119] for i in range(120)] if len(values) > 120 else values
-        return {"points": [{"time": point.last_updated.isoformat(), "value": value}
-                           for point in samples if (value := numeric(point.state)) is not None]}
+    now = dt_util.utcnow()
+    start = now - timedelta(hours=1)
+    records = history.get_significant_states(
+        hass, start, now, [entity_id], significant_changes_only=False, no_attributes=False,
+    )
+    values = records.get(entity_id, [])
+    # Inspect skipped records too, so downsampling cannot draw a line across an outage.
+    indices = {i * (len(values) - 1) // 119 for i in range(120)} if len(values) > 120 else None
+    points = []
+    gap = False
+    for index, point in enumerate(values):
+        value = numeric(point.state)
+        if value is None:
+            gap = True
+            if points and points[-1]["value"] is not None and (indices is None or index in indices):
+                points.append({"time": point.last_updated.isoformat(), "value": None})
+            continue
+        if indices is not None and index not in indices:
+            continue
+        sample = {"time": point.last_updated.isoformat(), "value": value}
+        if gap:
+            sample["break_before"] = True
+            gap = False
+        unit = point.attributes.get("unit_of_measurement")
+        if isinstance(unit, str) and unit:
+            sample["unit"] = unit[:64]
+        if point.attributes.get("device_class") == "temperature_delta":
+            sample["temperature_delta"] = True
+        points.append(sample)
+    return {"start": start.isoformat(), "end": now.isoformat(), "points": points}
+
+
+async def detail(hass, entity_id, kind):
+    if kind == "history":
+        from homeassistant.components.recorder import get_instance
+
+        return await get_instance(hass).async_add_executor_job(_history_points, hass, entity_id)
+    state = hass.states.get(entity_id)
+    if state is None:
+        raise DesktopError("The entity is unavailable.")
     if kind in ("camera", "image") and state.domain == kind:
         if kind == "camera":
             from homeassistant.components.camera import async_get_image

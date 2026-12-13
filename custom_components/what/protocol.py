@@ -12,11 +12,14 @@ from .dynamic_lighting import validate_lighting
 from .icue_protocol import validate_icue as _validate_icue
 from .icue_automation_protocol import validate_automation
 from .custom_protocol import validate_custom
+from .voicemeeter_protocol import validate_controls as validate_voicemeeter_controls
 
 MAX_MESSAGE = 8 * 1024 * 1024
 MAX_SENSORS = 10000
-SOURCES = ("hwinfo", "windows", "icue", "nvidia", "coretemp", "beacn", "custom")
+MAX_READING_ID = 512
+SOURCES = ("hwinfo", "windows", "icue", "nvidia", "coretemp", "beacn", "voicemeeter", "flux", "custom")
 KINDS = ("number", "text", "binary", "timestamp")
+FLUX_OPERATIONS = ("brighter", "dimmer", "warmer", "cooler", "toggle_disable", "toggle_darkroom", "toggle_grayscale")
 
 
 class ProtocolError(Exception):
@@ -79,6 +82,31 @@ def _text(data: dict, key: str, maximum: int = 512) -> str:
     if not isinstance(value, str) or not value or len(value) > maximum:
         raise ProtocolError(f"Invalid {key}")
     return value
+
+
+def _validate_voicemeeter(mixer):
+    if not isinstance(mixer, dict) or any(type(mixer.get(key)) is not bool
+            for key in ("enabled", "connected", "control_enabled", "cloud")):
+        raise ProtocolError("Invalid Voicemeeter settings")
+    if any(key in mixer and (not isinstance(mixer[key], str) or len(mixer[key]) > 64)
+           for key in ("edition", "version")):
+        raise ProtocolError("Invalid Voicemeeter identity")
+    channels = mixer.get("channels", [])
+    if not isinstance(channels, list) or len(channels) > 16:
+        raise ProtocolError("Invalid Voicemeeter channel list")
+    seen = set()
+    for channel in channels:
+        if not isinstance(channel, dict):
+            raise ProtocolError("Invalid Voicemeeter channel")
+        identifier = channel.get("id")
+        gain = channel.get("gain")
+        if (not isinstance(identifier, str) or not re.fullmatch(r"(strip|bus)_[0-7]", identifier)
+                or identifier in seen or not isinstance(channel.get("name"), str)
+                or not 0 < len(channel["name"]) <= 128 or type(channel.get("muted")) is not bool
+                or type(gain) not in (int, float) or not -60 <= gain <= 12):
+            raise ProtocolError("Invalid Voicemeeter channel")
+        seen.add(identifier)
+        validate_voicemeeter_controls(channel, ProtocolError)
 
 
 def _validate_app(app: Any) -> None:
@@ -177,7 +205,8 @@ def validate_message(data: Any, kind: str, device_id: str | None = None) -> dict
     if kind == "hello":
         _text(data, "name")
         _text(data, "app_version", 64)
-        for capability in ("delta_v1", "commands_v1", "transport_switch_v1", "command_deadline_v1", "desktop_v1"):
+        for capability in ("delta_v1", "metadata_delta_v1", "flux_delta_v1", "commands_v1", "transport_switch_v1",
+                           "command_deadline_v1", "desktop_v1"):
             if capability in data and type(data[capability]) is not bool:
                 raise ProtocolError("Invalid protocol capability")
         return data
@@ -221,9 +250,23 @@ def validate_message(data: Any, kind: str, device_id: str | None = None) -> dict
     if "selected_sensor_ids" in data:
         selected = data["selected_sensor_ids"]
         if (not isinstance(selected, list) or len(selected) > MAX_SENSORS
-            or any(not isinstance(v, str) or not v or len(v) > 128 for v in selected)
+            or any(not isinstance(v, str) or not 1 <= len(v) <= MAX_READING_ID for v in selected)
             or len(set(selected)) != len(selected)):
             raise ProtocolError("Invalid selected sensor catalogue")
+    if "voicemeeter" in data:
+        _validate_voicemeeter(data["voicemeeter"])
+    if "flux" in data:
+        flux = data["flux"]
+        if (not isinstance(flux, dict)
+                or any(type(flux.get(key)) is not bool for key in ("extended_enabled", "control_enabled", "available"))):
+            raise ProtocolError("Invalid f.lux control flags")
+        actions = flux.get("actions")
+        if (not isinstance(actions, list) or len(actions) > 32
+                or any(not isinstance(op, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", op) for op in actions)
+                or len(actions) != len(set(actions))):
+            raise ProtocolError("Invalid f.lux actions")
+        # An unknown future action must never become a remotely callable button.
+        data["flux"] = {**flux, "actions": [op for op in actions if op in FLUX_OPERATIONS]}
     if "beacn" in data:
         validate_beacn(data["beacn"], ProtocolError)
     if "custom" in data:
@@ -295,6 +338,8 @@ def validate_message(data: Any, kind: str, device_id: str | None = None) -> dict
             raise ProtocolError("Invalid controls metadata")
         if "notifications_enabled" in controls and type(controls["notifications_enabled"]) is not bool:
             raise ProtocolError("Invalid notification permission")
+        if "announcements_enabled" in controls and type(controls["announcements_enabled"]) is not bool:
+            raise ProtocolError("Invalid announcement permission")
         if "input_enabled" in controls and type(controls["input_enabled"]) is not bool:
             raise ProtocolError("Invalid input permission")
         permissions = controls.get("permissions")
@@ -385,22 +430,25 @@ def validate_message(data: Any, kind: str, device_id: str | None = None) -> dict
     rows = data.get("sensors")
     if not isinstance(rows, list) or len(rows) > MAX_SENSORS:
         raise ProtocolError("Invalid sensor list")
-    # Readings from a source, kind or state class this version doesn't know are
-    # skipped instead of rejecting the whole frame.
-    rows = data["sensors"] = [
-        row for row in rows
-        if not isinstance(row, dict) or (
-            row.get("source") in SOURCES and row.get("kind") in KINDS
-            and row.get("state_class", "") in ("", "measurement", "total_increasing"))
-    ]
+    supported = []
     seen = set()
     for row in rows:
         if not isinstance(row, dict):
             raise ProtocolError("Invalid sensor")
-        identity = _text(row, "id", 128)
+        identity = _text(row, "id", MAX_READING_ID)
         if identity in seen:
             raise ProtocolError("Duplicate sensor identifier")
         seen.add(identity)
+        # Even an unsupported reading replaces its previous ID in a delta.
+        # Check identity and metadata shape before ignoring future formats.
+        source, kind, state_class = row.get("source"), row.get("kind"), row.get("state_class", "")
+        if (source not in SOURCES or kind not in KINDS
+                or state_class not in ("", "measurement", "total", "total_increasing")):
+            if (not isinstance(source, str) or not source or not isinstance(kind, str)
+                    or not kind or not isinstance(state_class, str)):
+                raise ProtocolError("Invalid sensor metadata")
+            continue
+        supported.append(row)
         _text(row, "name")
         # HWiNFO can supply an empty group or unit for an otherwise valid reading.
         for field in ("group", "unit"):
@@ -410,7 +458,6 @@ def validate_message(data: Any, kind: str, device_id: str | None = None) -> dict
             raise ProtocolError("Invalid reading type")
         if type(row.get("available")) is not bool:
             raise ProtocolError("Invalid reading availability")
-        kind = row["kind"]
         if kind != "number" and (row["unit"] or row.get("state_class")):
             raise ProtocolError("Non-numeric reading has numeric metadata")
         value = row.get("value")
@@ -433,6 +480,7 @@ def validate_message(data: Any, kind: str, device_id: str | None = None) -> dict
                     raise ValueError("Missing time zone")
             except ValueError as err:
                 raise ProtocolError("Invalid timestamp") from err
+    data["sensors"] = supported
     return data
 
 
@@ -449,12 +497,16 @@ class StreamFrame(dict):
 class StreamState:
     """Reconstruct negotiated deltas, rejecting gaps before mutating state."""
 
-    def __init__(self):
+    def __init__(self, *, metadata_deltas=False, flux_deltas=False):
         self.rows = {}
         self.sensor_list = []
         self.sequence = 0
-        self.icue = None
-        self.icue_automation = None
+        self.cached_keys = ("icue", "icue_automation")
+        if metadata_deltas:
+            self.cached_keys += ("selected_sensor_ids", "voicemeeter")
+        if flux_deltas:
+            self.cached_keys += ("flux",)
+        self.metadata = {}
 
     def accept(self, data, device_id, deltas=False):
         if not deltas:
@@ -476,17 +528,23 @@ class StreamState:
             if (
                 not isinstance(removed, list)
                 or len(removed) > MAX_SENSORS
-                or any(not isinstance(i, str) for i in removed)
+                or any(not isinstance(i, str) or not 1 <= len(i) <= MAX_READING_ID for i in removed)
                 or len(set(removed)) != len(removed)
             ):
                 raise ProtocolError("Invalid removed readings")
-            # Readings skipped as unknown never entered the baseline.
-            removed = [i for i in removed if i in self.rows]
             validated = validate_message({**data, "type": "snapshot"}, "snapshot", device_id)
             changes = {r["id"]: r for r in validated["sensors"]}
-            if changes.keys() & set(removed):
-                raise ProtocolError("Reading both changed and removed")
             removed_ids = set(removed)
+            if changes.keys() & removed_ids:
+                raise ProtocolError("Reading both changed and removed")
+            if len(changes) != len(data["sensors"]):
+                # Match a fresh snapshot without copying the entire baseline
+                # when the only changes are unknown IDs we've never published.
+                skipped = {row["id"] for row in data["sensors"]} - changes.keys()
+                if skipped & removed_ids:
+                    raise ProtocolError("Reading both changed and removed")
+                removed_ids.update(skipped)
+            removed_ids = {key for key in removed_ids if key in self.rows}
             changed_ids = {key for key, row in changes.items() if self.rows.get(key) != row} | removed_ids
             # Heartbeats and unchanged values retain the immutable baseline.
             # Changed frames copy the dictionary in C rather than rebuilding it
@@ -510,17 +568,17 @@ class StreamState:
         if rows is not baseline:
             self.sensor_list = list(rows.values())
         self.rows, self.sequence = rows, seq
-        if "icue" in validated or kind == "snapshot":
-            self.icue = validated.get("icue")
-        if "icue_automation" in validated or kind == "snapshot":
-            self.icue_automation = validated.get("icue_automation")
+        if kind == "snapshot":
+            self.metadata.clear()
+        for key in self.cached_keys:
+            if key in validated:
+                self.metadata[key] = validated[key]
         return StreamFrame(
             {
                 **validated,
                 "type": "snapshot",
                 "sensors": self.sensor_list,
-                **({"icue_automation": self.icue_automation} if self.icue_automation is not None else {}),
-                **({"icue": self.icue} if self.icue is not None else {}),
+                **self.metadata,
             },
             rows,
             baseline,

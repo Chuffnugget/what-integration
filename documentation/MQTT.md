@@ -27,7 +27,7 @@ The sensor table has Local, Cloud and Fast updates columns. No route ticks means
 
 - **Local** permits readings on the direct LAN connection and brokers you explicitly classify as Local.
 - **Cloud** permits readings on the remote HA connection and brokers classified as Cloud.
-- **Fast updates** selects the faster numeric publishing interval. Defaults: normal 1,000 ms; high 100 ms. Settings allow normal 100 to 60,000 ms and high 50 ms up to the normal interval. This controls publishing, not how frequently a hardware sensor samples. State changes such as locking, display power, volume events and availability remain immediate.
+- **Fast updates** selects the faster numeric interval and skips automatic minimum changes. Under **Settings → Home Assistant Installations → Sensor Updates** on the PC, choose a preset for MQTT and the WHAT API. New profiles use Balanced. Upgrades preserve your rates. Locking, display power, volume events and availability remain immediate.
 
 Selected readings without an existing route choice start Local-only, including when upgrading an older profile. Review Cloud choices before using a cloud-classified route. A sensor withheld on the active route becomes unavailable in HA; its entity identity/history remain. Module and command permissions remain separate controls on the Modules page. Disabling sensor sharing does not revoke permission to control the PC. Explicit sensor denials also remove copies of those readings from media-control attributes.
 

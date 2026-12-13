@@ -57,6 +57,41 @@ def test_delta_cannot_be_used_without_negotiation():
         StreamState().accept(delta(), "pc-1")
 
 
+@pytest.mark.parametrize("negotiated", [False, True])
+def test_optional_metadata_omission_replacement_and_snapshot_revocation(negotiated):
+    stream = StreamState(metadata_deltas=negotiated)
+    mixer = {"enabled": True, "connected": True, "control_enabled": True, "cloud": False}
+    first = stream.accept(full() | {"selected_sensor_ids": ["one"], "voicemeeter": mixer}, "pc-1", True)
+    unchanged = stream.accept(delta(), "pc-1", True)
+    for key in ("selected_sensor_ids", "voicemeeter"):
+        assert (key in unchanged) == negotiated
+        if negotiated:
+            assert unchanged[key] is first[key]
+    with pytest.raises(ProtocolError):
+        stream.accept(delta(sequence=3, base_sequence=2, selected_sensor_ids="bad"), "pc-1", True)
+    replaced = stream.accept(delta(sequence=3, base_sequence=2, selected_sensor_ids=[],
+                                   voicemeeter=mixer | {"control_enabled": False}), "pc-1", True)
+    assert replaced["selected_sensor_ids"] == [] and not replaced["voicemeeter"]["control_enabled"]
+    reset = stream.accept(full() | {"sequence": 4}, "pc-1", True)
+    assert "selected_sensor_ids" not in reset and "voicemeeter" not in reset
+    assert "selected_sensor_ids" not in stream.accept(delta(sequence=5, base_sequence=4), "pc-1", True)
+
+
+@pytest.mark.parametrize("negotiated", [False, True])
+def test_flux_grants_require_negotiation_and_clear_on_snapshot(negotiated):
+    stream = StreamState(metadata_deltas=True, flux_deltas=negotiated)
+    controls = {"extended_enabled": True, "control_enabled": True, "available": True, "actions": ["warmer"]}
+    first = stream.accept(full() | {"flux": controls}, "pc-1", True)
+    unchanged = stream.accept(delta(), "pc-1", True)
+    assert ("flux" in unchanged) == negotiated
+    if negotiated:
+        assert unchanged["flux"] is first["flux"]
+    revoked = controls | {"control_enabled": False, "actions": []}
+    assert stream.accept(delta(sequence=3, base_sequence=2, flux=revoked), "pc-1", True)["flux"] == revoked
+    assert "flux" not in stream.accept(full() | {"sequence": 4}, "pc-1", True)
+    assert "flux" not in stream.accept(delta(sequence=5, base_sequence=4), "pc-1", True)
+
+
 def test_internal_delta_hints_preserve_baseline_and_ignore_wire_claims():
     stream = StreamState()
     first = stream.accept(full(), "pc-1", True)
@@ -84,6 +119,30 @@ def test_coretemp_source_survives_full_and_delta_streams():
     changed["value"] = 55
     assert stream.accept(delta(sensors=[changed]), "pc-1", True)["sensors"][0]["value"] == 55
 
+
+@pytest.mark.parametrize("include_optional", [False, True], ids=["two-fields", "four-fields"])
+def test_flux_readings_keep_independent_availability_across_deltas(include_optional):
+    stream = StreamState()
+    common = {"group": "f.lux", "source": "flux", "kind": "number", "type": 0,
+              "state_class": "measurement", "available": True}
+    colour = common | {"id": "flux_colour_temperature", "name": "Colour temperature", "unit": "K", "value": 4800}
+    brightness = common | {"id": "flux_relative_brightness", "name": "Relative brightness", "unit": "%", "value": 50}
+    rows = [colour, brightness]
+    if include_optional:
+        rows.extend([
+            common | {"id": "flux_unit_fade", "name": "Unit fade", "unit": "", "value": 0.375},
+            common | {"id": "flux_hue_colour_temperature", "name": "Hue colour temperature", "unit": "K", "value": 3050},
+        ])
+    initial = stream.accept(full() | {"sensors": rows}, "pc-1", True)
+    assert initial.readings == {row["id"]: row for row in rows}
+    dark = stream.accept(delta(sensors=[brightness | {"value": 0}]), "pc-1", True)
+    assert dark.readings[brightness["id"]]["value"] == 0
+    assert dark.readings[colour["id"]] == colour
+    unavailable = [row | {"available": False, "value": None} for row in rows]
+    stale = stream.accept(delta(sequence=3, base_sequence=2, sensors=unavailable), "pc-1", True)
+    assert stale["sensors"] == unavailable
+    restored = stream.accept(delta(sequence=4, base_sequence=3, sensors=rows), "pc-1", True)
+    assert restored.readings == initial.readings
 
 
 def test_unchanged_delta_reuses_baseline_without_mutating_old_frames():
@@ -123,3 +182,60 @@ def test_removing_an_unknown_reading_is_ignored():
     stream = StreamState()
     stream.accept(full(), "pc-1", True)
     assert len(stream.accept(delta(removed=["skipped_by_older_integration"]), "pc-1", True)["sensors"]) == 1
+
+
+@pytest.mark.parametrize("transport", ["api", "mqtt"])
+@pytest.mark.parametrize("field", ["source", "kind", "state_class"])
+def test_future_metadata_replaces_existing_reading_on_both_transports(transport, field):
+    from what_under_test.api import encode_payload
+    from what_under_test.mqtt_transport import decode, encode
+    from what_under_test.protocol import decode_json
+
+    stream = StreamState(metadata_deltas=True)
+
+    def receive(frame):
+        if transport == "mqtt":
+            _, decoded = decode("test", "pc", encode("test", "pc", "e", "s", frame["sequence"], frame))
+        else:
+            decoded = decode_json(encode_payload(frame))
+        return stream.accept(decoded, "pc-1", True)
+
+    row = SNAPSHOT["sensors"][0]
+    other = row | {"id": "other"}
+    first = receive(full() | {"sensors": [row, other], "selected_sensor_ids": [row["id"], "other"]})
+    future = row | {field: "new_format", "available": False, "value": None}
+    changed = receive(delta(sensors=[future, other | {"value": 18}, future | {"id": "new"}]))
+    assert changed.changed_ids == {row["id"], "other"}
+    assert changed["sensors"] == [other | {"value": 18}]
+    assert changed["selected_sensor_ids"] == first["selected_sensor_ids"]
+    assert first.readings[row["id"]] == row
+    heartbeat = receive(delta(sequence=3, base_sequence=2))
+    assert heartbeat.readings is changed.readings and not heartbeat.changed_ids
+    restored = receive(delta(sequence=4, base_sequence=3, sensors=[row]))
+    assert restored.readings[row["id"]] == row and restored.changed_ids == {row["id"]}
+    snapshot = receive(full() | {"sequence": 5, "sensors": [row | {field: "new_format"}, other]})
+    assert snapshot["sensors"] == [other]
+
+
+@pytest.mark.parametrize("change", [
+    {"id": ""}, {"id": []}, {"source": []}, {"kind": None}, {"state_class": 1},
+    {"source": ""}, {"kind": ""},
+])
+def test_malformed_metadata_does_not_remove_live_readings(change):
+    stream = StreamState()
+    baseline = stream.accept(full(), "pc-1", True)
+    with pytest.raises(ProtocolError):
+        stream.accept(delta(sensors=[SNAPSHOT["sensors"][0] | {"source": "future"} | change]), "pc-1", True)
+    assert stream.sequence == 1 and stream.rows is baseline.readings
+
+
+def test_unsupported_reading_cannot_conflict_with_change_or_removal():
+    stream = StreamState()
+    baseline = stream.accept(full(), "pc-1", True)
+    row = SNAPSHOT["sensors"][0]
+    future = row | {"kind": "future"}
+    for frame in (delta(sensors=[future, row]), delta(sensors=[future], removed=[row["id"]]),
+                  full() | {"sequence": 2, "sensors": [row, future]}):
+        with pytest.raises(ProtocolError):
+            stream.accept(frame, "pc-1", True)
+        assert stream.sequence == 1 and stream.rows is baseline.readings

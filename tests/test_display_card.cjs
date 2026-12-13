@@ -35,10 +35,52 @@ await page.evaluate(() => editor.remove());
 await page.evaluate(()=>{
  const A='a'.repeat(24),B='b'.repeat(24),C='c'.repeat(24);const monitor=(id,x,w,h)=>({id,name:id===A?'Main display':id===B?'Side display':'Projector',connected:true,enabled:id!==C,primary:id===A,group:id,x,y:0,width:w,height:h,rotation:1,refresh:60,modes:[{width:w,height:h,refresh:60},{width:w,height:h,refresh:120}]});
  window.fixtureMonitors=[monitor(A,0,1920,1080),monitor(B,1920,1920,1080),monitor(C,0,1920,1080)];window.calls=[];
- window.fixtureHass={states:{'sensor.pc_display_arrangement':{entity_id:'sensor.pc_display_arrangement',state:'2',attributes:{monitors:fixtureMonitors,layout_editor:true,control_enabled:true,busy:false,pending:false}}},callService:async(...args)=>{calls.push(args);const rows=args[2].layout;fixtureMonitors=fixtureMonitors.map(m=>{const row=rows.find(r=>r.id===m.id);return row?{...m,...row,enabled:true,primary:row.x===0&&row.y===0}:{...m,enabled:false};});fixtureHass.states["sensor.pc_display_arrangement"].attributes.monitors=fixtureMonitors;card.hass=fixtureHass;}};
- window.card=document.querySelector('what-display-layout-card');card.setConfig({entity:'sensor.pc_display_arrangement',title:'Desk displays'});card.hass=fixtureHass;
+ window.updateDisplay=()=>{
+   const id='sensor.pc_display_arrangement', previous=fixtureHass.states[id];
+   fixtureHass.states[id]={...previous,attributes:{...previous.attributes,monitors:structuredClone(fixtureMonitors)}};
+   card.hass=fixtureHass;
+ };
+ window.fixtureHass={states:{'sensor.pc_display_arrangement':{entity_id:'sensor.pc_display_arrangement',state:'2',attributes:{monitors:fixtureMonitors,layout_editor:true,control_enabled:true,busy:false,pending:false}}},callService:async(...args)=>{calls.push(args);const rows=args[2].layout;fixtureMonitors=fixtureMonitors.map(m=>{const row=rows.find(r=>r.id===m.id);return row?{...m,...row,enabled:true,primary:row.x===0&&row.y===0}:{...m,enabled:false};});fixtureHass.states["sensor.pc_display_arrangement"].attributes.monitors=fixtureMonitors;updateDisplay();}};
+ window.card=document.querySelector('what-display-layout-card');card.setConfig({entity:'sensor.pc_display_arrangement',title:'Desk displays'});updateDisplay();
 });
 const A='a'.repeat(24),B='b'.repeat(24),C='c'.repeat(24);
+// A keyboard edit rebuilds the board. Further keystrokes belong to the same display.
+await page.locator(`.screen[data-id="${B}"]`).focus();
+for (const [key,x,rotation] of [['ArrowRight',1930,1],['ArrowRight',1940,1],['r',1940,2]]) {
+  await page.keyboard.press(key);
+  assert.deepEqual(await page.evaluate(() => [
+    card.shadowRoot.activeElement?.dataset.id, card._draft[1].x, card._draft[1].rotation,
+  ]), [B,x,rotation]);
+}
+await page.keyboard.press('Tab');
+assert.equal(await page.evaluate(() => card.shadowRoot.activeElement?.dataset.rotate),B);
+await page.evaluate(() => card.reload());
+// A refused edit and edits subsequently undone must never submit an unchanged layout.
+await page.evaluate(async () => {
+  const original=structuredClone(fixtureMonitors);
+  fixtureMonitors=fixtureMonitors.slice(0,1);updateDisplay();card.reload();
+  card.action('disable');
+  if(card._dirty || !card._message.includes('at least one')) throw Error('Refused edit became a draft');
+  await card.apply();
+  fixtureMonitors=original;updateDisplay();card.reload();
+  card.field('selected',fixtureMonitors[1].id);
+  card.edit(()=>card.move(card._selected,10,0));
+  card.edit(()=>card.move(card._selected,-10,0));
+  if(card._dirty) throw Error('Undoing a move left Apply enabled');
+  await card.apply();
+  if(calls.length) throw Error('An unchanged display layout was submitted');
+});
+// Home Assistant preserves the object identity of entities that did not change.
+assert.equal(await page.evaluate(()=>{
+  const stringify=JSON.stringify;
+  let calls=0;
+  try {
+    JSON.stringify=(...args)=>{++calls;return stringify(...args);};
+    for(let i=0;i<100;i++)card.hass={...fixtureHass,states:{...fixtureHass.states,'sensor.outside':{state:String(i)}}};
+    card.hass=fixtureHass;
+    return calls;
+  } finally { JSON.stringify=stringify; }
+}),0);
 await page.locator(`[data-id="${B}"]`).click();
 const rotationTile=await page.locator(`[data-id="${B}"]`).boundingBox(),handle=await page.locator(`[data-rotate="${B}"]`).boundingBox();
 const cx=rotationTile.x+rotationTile.width/2,cy=rotationTile.y+rotationTile.height/2,hx=handle.x+handle.width/2,hy=handle.y+handle.height/2;
@@ -49,7 +91,7 @@ await page.locator(`[data-id="${B}"]`).click();await page.locator('[data-action=
 assert.equal(await page.evaluate(()=>card._draft[1].rotation),2);assert.equal(await page.evaluate(()=>calls.length),0);
 await page.locator('[data-action="primary"]').click();await page.locator('[data-action="apply"]').click();
 let sent=await page.evaluate(()=>calls[0][2]);assert.equal(sent.layout[1].x,0);assert.equal(sent.layout[0].x,-1920);assert.equal(sent.layout[1].rotation,2);assert.equal(sent.expected[1].rotation,1);
-await page.evaluate(()=>{fixtureMonitors[0].x=0;fixtureMonitors[0].y=0;fixtureMonitors[0].primary=true;Object.assign(fixtureMonitors[1],{x:1920,y:0,width:1920,height:1080,rotation:1,primary:false});card.hass=fixtureHass;card.reload();});
+await page.evaluate(()=>{fixtureMonitors[0].x=0;fixtureMonitors[0].y=0;fixtureMonitors[0].primary=true;Object.assign(fixtureMonitors[1],{x:1920,y:0,width:1920,height:1080,rotation:1,primary:false});updateDisplay();card.reload();});
 let bounds=await page.locator(`[data-id="${B}"]`).boundingBox();await page.mouse.move(bounds.x+bounds.width/2,bounds.y+bounds.height/2);await page.mouse.down();await page.mouse.move(bounds.x+bounds.width/2,bounds.y+bounds.height/2+100,{steps:8});await page.mouse.up();
 assert.ok(await page.evaluate(()=>card._draft[1].y>0));assert.equal(await page.evaluate(()=>calls.length),1);
 await page.locator('[data-action="reload"]').click();
@@ -57,25 +99,39 @@ const chip=await page.locator(`[data-inactive="${C}"]`).boundingBox(),board=awai
 await page.locator('[data-action="reload"]').click();
 await page.locator(`[data-id="${B}"]`).click();await page.locator('[data-field="duplicate"]').selectOption(A);await page.locator('[data-action="apply"]').click();sent=await page.evaluate(()=>calls.at(-1)[2]);assert.equal(sent.layout[0].group,sent.layout[1].group);
 await page.locator('[data-action="reload"]').click();await page.locator(`[data-id="${B}"]`).click();await page.locator('[data-action="rotate"]').click();
-await page.evaluate(()=>{fixtureMonitors[1].x=2000;card.hass=fixtureHass;});assert.ok(await page.locator('[data-action="apply"]').isDisabled());assert.ok(await page.evaluate(()=>card._conflict));
-await page.locator('[data-action="reload"]').click();await page.evaluate(()=>{fixtureMonitors[1].x=1920;card.hass=fixtureHass;});
+await page.evaluate(()=>{fixtureMonitors[1].x=2000;updateDisplay();});assert.ok(await page.locator('[data-action="apply"]').isDisabled());assert.ok(await page.evaluate(()=>card._conflict));
+await page.locator('[data-action="reload"]').click();await page.evaluate(()=>{fixtureMonitors[1].x=1920;updateDisplay();});
 // Live status changes must not replace focused controls or make the footer jump.
 await page.evaluate(()=>{
  Object.assign(fixtureMonitors[0],{enabled:true,primary:true,group:'a'.repeat(24),x:0,y:0,width:1920,height:1080,rotation:1,name:'Main monitor'});
  Object.assign(fixtureMonitors[1],{enabled:true,primary:false,group:'b'.repeat(24),x:1920,y:0,width:1080,height:1920,rotation:2,name:'BenQ portrait monitor'});
- fixtureMonitors[2].enabled=false;card.hass=fixtureHass;card.reload();card._selected='b'.repeat(24);card.render();
+ fixtureMonitors[2].enabled=false;updateDisplay();card.reload();card._selected='b'.repeat(24);card.render();
 });
 assert.match(await page.locator(`[data-id="${B}"] .monitor-name`).innerText(),/BenQ portrait monitor/);
 await page.locator('[data-place="left"]').click();
 assert.equal(await page.evaluate(()=>card._draft[1].x),-1080);
 assert.ok(await page.locator('[data-action="apply"]').isEnabled());
-await page.evaluate(()=>{window.originalSelect=card.shadowRoot.querySelector('[data-field="rotation"]');window.footerHeight=card.shadowRoot.querySelector('.footer').getBoundingClientRect().height;fixtureHass.states['sensor.pc_display_arrangement'].attributes.busy=true;card.hass=fixtureHass;});
+// Role changes can reuse the exact same sensor object. Preserve the draft
+// while denying both the visible controls and a direct Apply request.
+const callsBeforeRoleChange=await page.evaluate(()=>calls.length);
+await page.evaluate(()=>{fixtureHass.user={is_admin:false};card.hass=fixtureHass;});
+assert.ok(await page.locator('[data-action="apply"]').isDisabled());
+assert.ok(await page.locator('[data-field="rotation"]').isDisabled());
+assert.match(await page.locator('.footer .message').innerText(),/Home Assistant administrator/);
+await page.evaluate(async()=>{card.action('rotate');await card.apply();});
+assert.equal(await page.evaluate(()=>calls.length),callsBeforeRoleChange);
+await page.evaluate(()=>{fixtureHass.user={is_admin:true};card.hass=fixtureHass;});
+assert.deepEqual(await page.evaluate(()=>[card._draft[1].x,card._draft[1].rotation]),[-1080,2]);
+assert.ok(await page.locator('[data-field="rotation"]').isEnabled());
+assert.ok(await page.locator('[data-action="apply"]').isEnabled());
+assert.match(await page.locator('.footer .message').innerText(),/Ready to apply/);
+await page.evaluate(()=>{window.originalSelect=card.shadowRoot.querySelector('[data-field="rotation"]');window.footerHeight=card.shadowRoot.querySelector('.footer').getBoundingClientRect().height;fixtureHass.states['sensor.pc_display_arrangement'].attributes.busy=true;updateDisplay();});
 assert.ok(await page.locator('[data-action="apply"]').isDisabled());
 assert.ok(await page.locator('[data-field="rotation"]').isEnabled());
 assert.match(await page.locator('.footer .message').innerText(),/draft is kept/);
 assert.ok(await page.evaluate(()=>originalSelect===card.shadowRoot.querySelector('[data-field="rotation"]')));
 assert.equal(await page.evaluate(()=>card.shadowRoot.querySelector('.footer').getBoundingClientRect().height),await page.evaluate(()=>footerHeight));
-await page.evaluate(()=>{fixtureHass.states['sensor.pc_display_arrangement'].attributes.busy=false;fixtureMonitors[2].width=640;fixtureMonitors[0].refresh=60.00001;card.hass=fixtureHass;});
+await page.evaluate(()=>{fixtureHass.states['sensor.pc_display_arrangement'].attributes.busy=false;fixtureMonitors[2].width=640;fixtureMonitors[0].refresh=60.00001;updateDisplay();});
 assert.ok(await page.locator('[data-action="apply"]').isEnabled());
 assert.equal(await page.evaluate(()=>card._conflict),false);
 assert.ok(await page.evaluate(()=>originalSelect===card.shadowRoot.querySelector('[data-field="rotation"]')));
@@ -84,7 +140,7 @@ await page.evaluate(()=>{window.savedService=fixtureHass.callService;fixtureHass
 await page.locator('[data-action="apply"]').click();
 assert.equal(await page.evaluate(()=>card._pending),true);
 assert.match(await page.locator('.footer .message').innerText(),/Waiting for Windows/);
-await page.evaluate(()=>{Object.assign(fixtureMonitors[1],{x:-1080,y:0});card.hass=fixtureHass;fixtureHass.callService=savedService;});
+await page.evaluate(()=>{Object.assign(fixtureMonitors[1],{x:-1080,y:0});updateDisplay();fixtureHass.callService=savedService;});
 assert.equal(await page.evaluate(()=>card._pending),false);
 assert.equal(await page.evaluate(()=>card._dirty),false);
 // A different layout is a conflict, whether it arrives before the service
@@ -94,7 +150,7 @@ for(const duringService of [true,false]){
  await page.evaluate(during=>{
   window.reportDifferentLayout=()=>{
    fixtureMonitors[1].y+=50;
-   card.hass=fixtureHass;
+   updateDisplay();
   };
   fixtureHass.callService=async()=>{if(during)reportDifferentLayout();};
  },duringService);
@@ -129,7 +185,7 @@ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerW
 await page.evaluate(()=>{
  Object.assign(fixtureMonitors[0],{enabled:true,primary:true,group:'a'.repeat(24),x:0,y:0,width:3840,height:2160,rotation:1,name:'Odyssey G8 · 41b653'});
  Object.assign(fixtureMonitors[1],{enabled:true,primary:false,group:'b'.repeat(24),x:3840,y:0,width:3840,height:2160,rotation:1,name:'BenQ EW3270U · 4b4c9a'});
- card.hass=fixtureHass;card.reload();
+ updateDisplay();card.reload();
 });
 for(const width of [980,440,280]) {
  await page.setViewportSize({width:1120,height:1100});
@@ -163,15 +219,38 @@ assert.equal(await page.evaluate(()=>card._draft[1].width),2160);
 await page.evaluate(()=>{
  Object.assign(fixtureMonitors[1],{group:'a'.repeat(24),x:0,y:0,width:3840,height:2160,rotation:1});
  Object.assign(fixtureMonitors[2],{enabled:true,group:'c'.repeat(24),x:3840,y:0,width:3840,height:2160,rotation:1});
- card.style.width='350px';card.hass=fixtureHass;card.reload();
+ card.style.width='350px';updateDisplay();card.reload();
 });
 await page.waitForFunction(()=>card._observedWidth===350);
+// Windows can name an otherwise identical clone group after any member.
+assert.ok(await page.evaluate(()=>{
+  card._requestedRows=card._expected.map(row=>({...row,group:row.group==='a'.repeat(24)?'b'.repeat(24):row.group}));
+  const matches=card.requestedVisible();
+  card._requestedRows=null;
+  return matches;
+}));
+await page.locator('[data-field="selected"]').selectOption(A);
+await page.locator('[data-action="extend"]').click();
+assert.equal(await page.evaluate(()=>card.applyReason()),'Ready to apply your arrangement.');
+assert.deepEqual(await page.evaluate(()=>card._draft.map(m=>m.group)),[A,B,C]);
+// C mirrors B; then B moves to A's group. C is independent but still carries
+// B's former group label. Splitting A must leave all three displays independent.
+for (const [target, source] of [[C,B],[B,A]]) {
+  await page.locator('[data-field="selected"]').selectOption(target);
+  await page.locator('[data-field="duplicate"]').selectOption(source);
+  assert.equal(await page.evaluate(()=>card.applyReason()),'Ready to apply your arrangement.');
+}
+await page.locator('[data-field="selected"]').selectOption(A);
+await page.locator('[data-action="extend"]').click();
+assert.deepEqual(await page.evaluate(()=>card._draft.map(m=>m.group)),[A,B,C]);
+assert.equal(await page.evaluate(()=>card.applyReason()),'Ready to apply your arrangement.');
+await page.locator('[data-action="reload"]').click();
 assert.ok(await page.evaluate(()=>[...card.shadowRoot.querySelectorAll('.screen')].every(tile=>{
  const number=tile.querySelector('strong').getBoundingClientRect(),rotate=tile.querySelector('.rotate'),marker=tile.querySelector('.primary-marker');
  return (!rotate.getClientRects().length || number.right<=rotate.getBoundingClientRect().left)
   && (!marker || number.left>=marker.getBoundingClientRect().right);
 })), 'Mirrored display numbers must not collide with rotation or primary controls');
-await page.evaluate(()=>{fixtureHass.states['sensor.pc_display_arrangement'].attributes.control_enabled=false;card.hass=fixtureHass;});assert.ok(await page.locator('[data-action="apply"]').isDisabled());
+await page.evaluate(()=>{fixtureHass.states['sensor.pc_display_arrangement'].attributes.control_enabled=false;updateDisplay();});assert.ok(await page.locator('[data-action="apply"]').isDisabled());
 await page.evaluate(async()=>{await import('/card.js?manual=1');});assert.equal(await page.evaluate(()=>window.customCards.filter(c=>c.type==='what-display-layout-card').length),1);
 assert.deepEqual(errors,[]);await browser.close();console.log('PASS: primary normalization, staged rotation/drag, inactive drop, duplicate, stale state, mobile width, permissions; no browser errors.');
 })().catch(e=>{console.error(e);process.exit(1)});

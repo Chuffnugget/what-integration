@@ -32,6 +32,7 @@ class SavedCommand(WhatEntity, ButtonEntity):
     def __init__(self, coordinator, command):
         super().__init__(coordinator, command["id"], command["name"])
         self.command_id = command["id"]
+        self._was_online = coordinator.last_update_success
 
     @property
     def command(self):
@@ -46,12 +47,14 @@ class SavedCommand(WhatEntity, ButtonEntity):
 
     @callback
     def _handle_coordinator_update(self):
-        # Pick up renames from the PC; the registry identity stays the same.
-        if "name" in self.command:
-            self._attr_name = entity_name(self.command["name"], "custom")
-        if ("custom" in getattr(self.coordinator, "changed_modules", {"custom"})
-                or getattr(self.coordinator, "force_entity_update", True)):
-            self.async_write_ha_state()
+        online = self.coordinator.last_update_success
+        if (online == self._was_online and not getattr(self.coordinator, "force_entity_update", True)
+                and "custom" not in getattr(self.coordinator, "changed_modules", {"custom"})):
+            return
+        self._was_online = online
+        if name := self.command.get("name"):
+            self._attr_name = entity_name(name, "custom")
+        self.async_write_ha_state()
 
     async def async_press(self):
         if not self.available:

@@ -5,6 +5,7 @@ import asyncio
 import math
 import re
 
+from homeassistant.core import valid_entity_id
 from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er
 
 from .desktop_controls import DesktopError, PUBLIC_ATTRIBUTES, controls, numeric, script_inputs
@@ -138,7 +139,7 @@ class DesktopCatalog:
             self._view = self._control.union(options.get(VIEW, ()))
         return self._view, self._control
 
-    def resolve(self, binding, *, write=False, include_disabled=False):
+    def resolve(self, binding, *, write=False, include_disabled=False, allow_missing_state=False):
         if not isinstance(binding, dict):
             raise DesktopError("Choose a shared entity.")
         requested = binding.get("registry_id") or binding.get("entity_id")
@@ -153,11 +154,11 @@ class DesktopCatalog:
         if item is not None and item.disabled_by is not None and not include_disabled:
             raise DesktopError("This entity is unavailable.")
         if view_all(self.entry.options) or self._lights_granted(entity_id):
-            if item is None and self.hass.states.get(entity_id) is None:
+            if item is None and not allow_missing_state and self.hass.states.get(entity_id) is None:
                 raise DesktopError("This entity is unavailable.")
         elif (item.id if item else requested) not in view and not (not binding.get("registry_id") and entity_id in view):
             raise DesktopError("This PC has no access to this entity.")
-        if "." not in entity_id:
+        if not valid_entity_id(entity_id):
             raise DesktopError("This entity is unavailable.")
         if write and not self._can_control_visible(entity_id, item.id if item else ""):
             raise DesktopError("This PC has no access to this entity.")
@@ -210,6 +211,14 @@ class DesktopCatalog:
                                 or entity_id)[:256], "domain": domain, "integration": item.platform if item else "",
                     "area": area.name if area else "", "area_id": area.id if area else "",
                     "device": (device.name_by_user or device.name or "") if device else ""}
+        if item and item.platform == "what" and item.config_entry_id == self.entry.entry_id and domain in ("sensor", "binary_sensor"):
+            pc = self.entry.unique_id
+            prefix = f"{pc}_"
+            if pc and item.unique_id.startswith(prefix):
+                reading_id = item.unique_id[len(prefix):]
+                readings = getattr(getattr(self.entry, "runtime_data", None), "readings", {})
+                if reading_id in readings:
+                    metadata.update(local_pc=pc, local_reading_id=reading_id)
         if metadata_only:
             return metadata
         attrs = entity_attributes(domain, attrs, item)
@@ -229,7 +238,9 @@ class DesktopCatalog:
         return {**metadata, **extra,
                 "icon": attrs.get("icon", ""), "state": state.state if state and not masked else "unavailable",
                 "available": bool(state and not masked and state.state != "unavailable" and (
-                    state.state != "unknown" or domain in STATE_OPTIONAL_DOMAINS)),
+                    state.state != "unknown" or domain in STATE_OPTIONAL_DOMAINS
+                    or (domain in ("select", "input_select") and isinstance(attrs.get("options"), list)
+                        and bool(attrs["options"])))),
                 "unit": str(attrs.get("unit_of_measurement") or "")[:64],
                 "attributes": {k: safe_value(v) for k, v in attrs.items() if k in public and not masked},
                 "actions": actions}

@@ -15,12 +15,13 @@ def probe(**changes):
     return {"type": "ui_probe", "id": "a" * 32, "keys": ["1_0_1"], **changes}
 
 
-def test_feedback_does_not_replace_telemetry_or_send_commands():
+@pytest.mark.parametrize("reading", ["1_0_1", "x" * 257, "x" * 512])
+def test_feedback_does_not_replace_telemetry_or_send_commands(reading):
     async def run():
         client = WhatClient(None, "localhost", 48765, "token", "00" * 32)
         client.ui_feedback = True
-        client.entity_resolver = lambda keys: ["sensor.renamed_temperature"] if keys == ["1_0_1"] else []
-        incoming = iter([probe(), copy.deepcopy(SNAPSHOT)])
+        client.entity_resolver = lambda keys: ["sensor.renamed_temperature"] if keys == [reading] else []
+        incoming = iter([probe(keys=[reading]), copy.deepcopy(SNAPSHOT)])
         sent = []
         async def receive():
             return next(incoming)
@@ -37,7 +38,7 @@ def test_feedback_does_not_replace_telemetry_or_send_commands():
 
 @pytest.mark.parametrize("supported,frame", [
     (False, probe()), (True, probe(id="bad")), (True, probe(keys=["x"] * 17)),
-    (True, probe(keys=[None])), (True, probe(keys=["x" * 257])),
+    (True, probe(keys=[None])), (True, probe(keys=[""])), (True, probe(keys=["x" * 513])),
 ])
 def test_feedback_requires_negotiation_and_bounded_keys(supported, frame):
     async def run():

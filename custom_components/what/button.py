@@ -15,7 +15,9 @@ PARALLEL_UPDATES = 1
 
 async def async_setup_entry(hass, entry, async_add_entities):
     from .custom import discover_commands
+    from .flux import discover_flux
     discover_commands(entry, async_add_entities)
+    discover_flux(entry, async_add_entities)
     async_add_entities([RestartWhat(entry.runtime_data)])
     async_add_entities([CleanupAction(entry.runtime_data, operation, name) for operation, name in (
         ("preview", "Preview entity cleanup"), ("remove", "Remove previewed entities"),
@@ -47,6 +49,9 @@ class WindowsAction(WindowsControlEntity, ButtonEntity):
 class IcueRelease(IcueEntity, ButtonEntity):
     def __init__(self, coordinator, device):
         super().__init__(coordinator, device, "release", "Return lighting to iCUE")
+    @property
+    def available(self):
+        return super().available and bool(self.device["leds"])
     async def async_press(self):
         await self.send("icue_release")
 
@@ -65,6 +70,7 @@ class CleanupAction(WhatEntity, ButtonEntity):
 
     def __init__(self, coordinator, operation, name):
         super().__init__(coordinator, "entity_cleanup_" + operation, name)
+        self.coordinator_context = coordinator.entity_maintenance
         self.operation = operation
 
     @property

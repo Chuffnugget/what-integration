@@ -1,4 +1,30 @@
 """Validation of the iCUE SDK device data sent by the PC."""
+
+
+class IcueIndex:
+    """Share one lookup per device, LED and property across the entity platforms."""
+
+    def __init__(self, devices=()):
+        self.devices = {}
+        self.colors = {}
+        self.properties = {}
+        self.topology = {}
+        for device in devices:
+            key = device["id"]
+            self.devices[key] = device
+            colors = {
+                led["id"]: tuple(rgb) if (rgb := led.get("rgb")) is not None else None
+                for led in device["leds"]
+            }
+            props = {prop["id"]: prop for prop in device["properties"]}
+            self.properties[key] = props
+            self.topology[key] = (frozenset(colors), frozenset((k, p["writable"]) for k, p in props.items()))
+            values = [rgb for rgb in colors.values() if rgb is not None]
+            # None identifies the whole-device light. Individual LED IDs are integers.
+            colors[None] = tuple(round(sum(channel) / len(values)) for channel in zip(*values)) if values else None
+            self.colors[key] = colors
+
+
 def validate_icue(data, error):
     def fail():
         raise error("Invalid iCUE metadata")

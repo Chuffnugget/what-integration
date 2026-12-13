@@ -44,6 +44,14 @@ def test_pc_services_offer_required_device_selector(descriptions, name):
     assert not field['selector']['device'].get('multiple', False)
 
 
+def test_recorder_preview_requires_explicit_what_sensors(descriptions):
+    field = descriptions['recorder_exclusions']['fields']['sensors']
+    assert field['required'] is True
+    assert field['selector']['entity'] == {
+        'multiple': True, 'filter': {'integration': 'what', 'domain': ['sensor', 'binary_sensor']},
+    }
+
+
 def test_wallpaper_operation_choices_and_paths_match_service(descriptions):
     tree = ast.parse((ROOT / 'wallpaper.py').read_text(encoding='utf-8'))
     operations = next(ast.literal_eval(node.value) for node in tree.body

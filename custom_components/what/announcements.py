@@ -20,7 +20,12 @@ from .service_target import coordinator_for_device, require_admin
 
 
 def permitted(coordinator):
-    return coordinator.last_update_success and (coordinator.data or {}).get("announcements", {}).get("enabled", False)
+    data = coordinator.data or {}
+    # Older senders only advertised the module flag. An explicit restriction
+    # for this installation takes precedence over the global module setting.
+    return (coordinator.last_update_success
+            and data.get("announcements", {}).get("enabled") is True
+            and data.get("controls", {}).get("announcements_enabled", True) is True)
 
 
 async def send(coordinator, action, args):

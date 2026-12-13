@@ -231,7 +231,7 @@ async def test_pairing_recovery_preserves_customizations(flow_hass, paired_entry
     assert paired_entry.unique_id == HELLO["device_id"]
     assert paired_entry.options == original_options | {
         "direct_enabled": True, "remote_enabled": True, "mqtt_enabled": False,
-        "preferred_transport": "local",
+        "preferred_transport": "local", "direct_address_source": "manual",
     }
     assert devices.async_get(device.id).identifiers == {("what", HELLO["device_id"])}
     assert registry.async_get(entity.entity_id).name == "My custom name"
@@ -267,9 +267,11 @@ async def test_discovery_requires_pairing(flow_hass, pc_client):
     assert pc_client.call_args.kwargs["device_id"] == HELLO["device_id"]
 
 
-@pytest.mark.parametrize("case", ["verified", "unverified", "unchanged", "pairing_changed"])
+@pytest.mark.parametrize("case", ["verified", "unverified", "unchanged", "pairing_changed", "manual"])
 async def test_discovery_address_update(flow_hass, paired_entry, pc_client, case):
-    if case == "unverified":
+    if case == "manual":
+        flow_hass.config_entries.async_update_entry(paired_entry, options={"direct_address_source": "manual"})
+    elif case == "unverified":
         pc_client.return_value.connect.side_effect = aiohttp.ServerFingerprintMismatch(
             b"old", b"new", "192.0.2.20", 9435,
         )
@@ -288,7 +290,7 @@ async def test_discovery_address_update(flow_hass, paired_entry, pc_client, case
     assert paired_entry.data["host"] == ("192.0.2.20" if case == "verified" else PAIRING["host"])
     assert paired_entry.data["token"] == ("b" * 64 if case == "pairing_changed" else PAIRING["token"])
     assert paired_entry.data["fingerprint"] == PAIRING["fingerprint"]
-    if case == "unchanged":
+    if case in ("unchanged", "manual"):
         pc_client.assert_not_called()
     else:
         assert pc_client.call_args.kwargs == PAIRING | {"host": "192.0.2.20", "device_id": HELLO["device_id"]}
@@ -319,6 +321,7 @@ async def test_pair_without_direct_pc_access(flow_hass, pc_client, mode):
     assert entry.options == {
         "direct_enabled": False, "remote_enabled": mode == "api", "mqtt_enabled": mode == "mqtt",
         "preferred_transport": "mqtt" if mode == "mqtt" else "local", "desktop_access": "control",
+        "direct_address_source": "learned" if mode == "mqtt" else "disabled",
     }
     assert entry.data["host"] == "localhost"
     pc_client.assert_not_called()

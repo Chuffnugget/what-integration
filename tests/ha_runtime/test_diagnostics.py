@@ -34,7 +34,7 @@ async def test_certificate_failure_creates_repair_without_blocking_alternates(
         assert not coordinator.last_update_success
     else:
         with pytest.raises(ConfigEntryNotReady):
-            await coordinator.async_connect()
+            await coordinator.async_connect(restore_offline=True)
         assert coordinator.data is None
     assert ir.async_get(flow_hass).async_get_issue(
         "what", f"{paired_entry.entry_id}_local_certificate_mismatch",
@@ -81,6 +81,25 @@ async def test_diagnostics_before_setup(flow_hass, paired_entry):
     assert PAIRING["token"] not in json.dumps(report)
 
 
+async def test_diagnostics_distinguish_waiting_from_a_cached_snapshot(flow_hass, paired_entry):
+    from custom_components.what.coordinator import WhatCoordinator, UpdateFailed
+    from custom_components.what.diagnostics import async_get_config_entry_diagnostics
+
+    with patch("custom_components.what.coordinator.async_get_clientsession", return_value=None):
+        coordinator = WhatCoordinator(flow_hass, paired_entry)
+    paired_entry.runtime_data = coordinator
+    coordinator._wait_for_authenticated_connection()
+    report = await async_get_config_entry_diagnostics(flow_hass, paired_entry)
+    assert not report["snapshot_available"] and report["snapshot_age_seconds"] is None
+    coordinator._accept({"sensors": []})
+    for connected in (True, False):
+        if not connected:
+            coordinator.async_set_update_error(UpdateFailed("Disconnected"))
+        report = await async_get_config_entry_diagnostics(flow_hass, paired_entry)
+        assert report["connected"] is connected
+        assert report["snapshot_available"] and report["snapshot_age_seconds"] >= 0
+
+
 async def test_diagnostics_include_modules_without_private_payloads(flow_hass, paired_entry):
     from custom_components.what.connection_health import ConnectionHealth
     from custom_components.what.diagnostics import async_get_config_entry_diagnostics, MODULES
@@ -120,3 +139,19 @@ async def test_diagnostics_include_modules_without_private_payloads(flow_hass, p
     assert report["modules"]["icue"]["versions"]["sdk_version"] is None
     assert report["modules"]["icue"]["devices_count"] == 1
     assert report["windows_permissions"] == {"media": True, "urls": False}
+
+
+async def test_renamed_hwinfo_headroom_switches_to_delta_after_first_live_sample(flow_hass, paired_entry):
+    from homeassistant.components.sensor.const import UNIT_CONVERTERS
+    from custom_components.what.coordinator import WhatCoordinator
+    from custom_components.what.sensor import HardwareSensor
+
+    with patch.object(WhatCoordinator, "_new_client", return_value=None):
+        coordinator = WhatCoordinator(flow_hass, paired_entry)
+    coordinator.hello = HELLO
+    row = {"source": "hwinfo", "name": "Thermal margin", "group": "CPU", "unit": "°C",
+           "kind": "number", "value": 20, "available": True, "state_class": "measurement"}
+    coordinator.readings = {"hw": row}
+    entity = HardwareSensor(coordinator, "hw", row)
+    row["temperature_delta"] = True
+    assert UNIT_CONVERTERS[entity.device_class].convert(entity.native_value, entity.native_unit_of_measurement, "°F") == 36

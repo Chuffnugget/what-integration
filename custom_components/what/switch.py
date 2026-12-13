@@ -1,8 +1,9 @@
-"""Switches: WHAT diagnostic logging, BEACN toggles and writable iCUE device settings."""
+"""Diagnostic logging, mixer switches and writable iCUE device settings."""
 from homeassistant.const import EntityCategory
 from .app_entity import AppControlEntity
 from homeassistant.components.switch import SwitchEntity
 from .icue import IcueEntity, discover
+from .voicemeeter import MixerSwitch, discover_controls
 
 # Serialize actions within this platform; commands are never replayed.
 PARALLEL_UPDATES = 1
@@ -11,6 +12,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     async_add_entities([DiagnosticLogging(entry.runtime_data)])
     from .beacn import discover_beacn
     discover_beacn(entry, async_add_entities, "switch")
+    discover_controls(entry, async_add_entities, MixerSwitch)
     discover(
         entry,
         async_add_entities,
@@ -23,10 +25,8 @@ class IcueSwitch(IcueEntity, SwitchEntity):
         self.property_id = prop["id"]
     @property
     def prop(self):
-        return next(
-            (p for p in (self.device or {}).get("properties", []) if p["id"] == self.property_id),
-            {},
-        )
+        return self.coordinator.icue_index.properties.get(self.icue_id, {}).get(self.property_id, {})
+    observed_value = prop
     @property
     def available(self):
         return super().available and self.prop.get("writable", False)

@@ -35,12 +35,15 @@ class DesktopBridge:
         self.cancelable = {}
         self.bindings = []
         self.watched_bindings = {}
-        self.template_registry_ids = set()
+        self.local_entities = set()
+        self.registry_only_ids = set()
         self.unlisten = None
         self.registry_unlisten = None
         self.timer = None
         self.subscription_id = ""
         self.latest_subscription = ""
+        self.subscription_task = None
+        self.queued_subscription = None
         self.initial_snapshot = ""
         self.next_flush = 0
         self.dirty = set()
@@ -52,6 +55,8 @@ class DesktopBridge:
         self.send_lock = asyncio.Lock()
         self._script_options = None
         self._script_listeners = []
+        self._script_revision = 0
+        self._script_lock = asyncio.Lock()
 
     async def start(self):
         ready = {"type": "desktop_ready", "widget_templates": True}
@@ -113,24 +118,47 @@ class DesktopBridge:
                                    for row in message["rows"]]
             await self.ws.send_json(message)
 
-    def submit(self, msg):
+    async def submit(self, msg):
         identifier = msg.get("id")
         if self.closed or not isinstance(identifier, str) or not REQUEST_ID.fullmatch(identifier):
             return
         now = self.hass.loop.time()
         while self.recent and self.recent[0] <= now - 1:
             self.recent.popleft()
-        if len(self.tasks) >= 12 or len(self.recent) >= 40:
-            return
-        self.recent.append(now)
         if identifier in self.cancelable:
             return
-        if msg.get("op") == "subscribe":
+        op = msg.get("op")
+        if op == "cancel":
+            await self._process(identifier, msg)
+            return
+        if len(self.recent) >= 40 or (op != "subscribe" and len(self.tasks) >= 12):
+            # Reply on the reader rather than spawning unbounded tasks behind a
+            # slow socket. No service call has started for this request.
+            message = ("Home Assistant is busy. The action was not run. Try again."
+                       if op == "action" else "Home Assistant is busy. Try again.")
+            await self._send({"type": "desktop_result", "id": identifier, "ok": False, "code": "busy", "message": message})
+            return
+        self.recent.append(now)
+        if op == "subscribe":
             self.latest_subscription = identifier
+            # Keep the newest desired watch set even when all ordinary reads are busy.
+            self.queued_subscription = (identifier, msg)
+            if self.subscription_task is None or self.subscription_task.done():
+                self.subscription_task = self._track(self._apply_subscriptions())
+            return
         task = self._track(self._process(identifier, msg))
-        if msg.get("op") in ("search", "detail"):
+        if op in ("search", "detail"):
             self.cancelable[identifier] = task
             task.add_done_callback(lambda done: self.cancelable.pop(identifier, None))
+
+    async def _apply_subscriptions(self):
+        try:
+            while self.queued_subscription is not None and not self.closed:
+                identifier, msg = self.queued_subscription
+                self.queued_subscription = None
+                await self._process(identifier, msg)
+        finally:
+            self.subscription_task = None
 
     async def _process(self, identifier, msg):
         reply = {"type": "desktop_result", "id": identifier}
@@ -140,18 +168,8 @@ class DesktopBridge:
         try:
             async with asyncio.timeout(15):
                 op = msg.get("op")
-                if op in ("search", "subscribe", "action") and self._script_options is not revision:
-                    mode = access_mode(revision)
-                    if mode == "control" or (mode == "selected" and
-                            any(current_id(self.hass, key).startswith("script.") for key in revision.get(CONTROL, ()))):
-                        # Newly added scripts are automatically controllable on a full-access
-                        # pairing. Invalidate their cached field schemas when services change.
-                        if self.hass.services.has_service("script", "turn_on"):
-                            self.catalog.descriptions = await async_get_all_descriptions(self.hass)
-                        if not self._script_listeners:
-                            self._script_listeners = [self.hass.bus.async_listen(event, self._script_changed)
-                                                      for event in ("service_registered", "service_removed")]
-                    self._script_options = revision
+                if op in ("search", "subscribe", "action"):
+                    await self._refresh_scripts(revision)
                 if op == "search":
                     data = await self.catalog.search(msg.get("query", ""), msg.get("kind", ""),
                                                      msg.get("offset", 0), msg.get("limit", 25),
@@ -166,7 +184,7 @@ class DesktopBridge:
                                 del choices[index:]
                                 break
                             row_budget -= size
-                    data["rows"] = next(self._chunks(data["rows"], budget=row_budget), [])
+                    data["rows"] = next(self._chunks(data["rows"], budget=row_budget, search=True), [])
                 elif op == "cancel":
                     target = msg.get("target")
                     task = self.cancelable.get(target) if isinstance(target, str) else None
@@ -176,27 +194,24 @@ class DesktopBridge:
                 elif op == "subscribe":
                     if self.latest_subscription and self.latest_subscription != identifier:
                         raise DesktopError("The subscription was superseded.")
-                    data = self._subscribe(identifier, msg.get("bindings"))
-                    chunks = iter(self._chunks(data["rows"]))
-                    data["rows"] = next(chunks, [])
-                    extra_rows = chunks
+                    chunks = self._subscribe(identifier, msg.get("bindings"))
+                    extra_rows = chunks[1:]
+                    remaining_rows = sum(len(chunk) for chunk in extra_rows)
+                    data = {"rows": chunks[0] if chunks else [], "snapshot_complete": not extra_rows}
                 elif op == "action":
                     if identifier in self.action_ids or len(self.action_ids) >= 65536:
                         raise DesktopError("Action already submitted or session limit reached.")
                     self.action_ids.add(identifier)
                     data = await self._action(msg)
                 elif op == "detail":
-                    entity_id, _ = self.catalog.resolve(msg.get("binding"))
-                    state = self.hass.states.get(entity_id)
-                    if not state or not self.catalog.row(msg["binding"])["available"]:
-                        raise DesktopError("The entity is unavailable.")
-                    if msg.get("kind") == "group":
+                    kind = msg.get("kind")
+                    entity_id = self._detail_entity(msg.get("binding"), kind)
+                    if kind == "group":
                         group_binding = msg["binding"]
                         data = {}
                     else:
-                        data = {"data": await detail(self.hass, state, msg.get("kind"))}
-                    current = self.catalog.row(msg["binding"])
-                    if current["entity_id"] != entity_id or not current["available"]:
+                        data = {"data": await detail(self.hass, entity_id, kind)}
+                    if self._detail_entity(msg["binding"], kind) != entity_id:
                         raise DesktopError("The entity is unavailable.")
                 else:
                     raise DesktopError("Unsupported Desktop operation.")
@@ -209,6 +224,8 @@ class DesktopBridge:
             message = ("Home Assistant could not confirm the action. Check the target before trying again."
                        if msg.get("op") == "action" else "Home Assistant did not respond in time.")
             reply = {"type": "desktop_result", "id": identifier, "ok": False, "message": message}
+            if msg.get("op") == "detail":
+                reply["code"] = "timeout"
         except Exception as err:
             # Some provider exceptions contain user data or camera credentials.
             _LOGGER.debug("WHAT Desktop request failed (%s)", type(err).__name__)
@@ -219,7 +236,9 @@ class DesktopBridge:
             for chunk in extra_rows:
                 if not reply.get("ok") or self.subscription_id != identifier:
                     break
-                await self._send({"type": "desktop_states", "id": identifier, "rows": chunk}, revision=revision)
+                remaining_rows -= len(chunk)
+                await self._send({"type": "desktop_states", "id": identifier, "rows": chunk,
+                                  "snapshot_complete": remaining_rows == 0}, revision=revision)
         except Exception as err:
             _LOGGER.debug("WHAT Desktop reply could not be delivered (%s)", type(err).__name__)
         finally:
@@ -230,8 +249,35 @@ class DesktopBridge:
 
     @callback
     def _script_changed(self, event):
-        if event.data.get("domain") == "script":
+        if event.data.get("domain") == "script" and not self.closed:
+            self._script_revision += 1
             self._script_options = None
+            # Service definitions can change without an entity state event.
+            # Refresh all subscribed scripts together on the normal flush timer.
+            self.dirty.update(key for key in self.watched_bindings if key.startswith("script."))
+            if self.dirty:
+                self._schedule()
+
+    async def _refresh_scripts(self, revision):
+        if self._script_options is revision:
+            return
+        async with self._script_lock:
+            while self._script_options is not revision:
+                if self.closed or self.catalog.entry.options is not revision:
+                    raise DesktopError("Sharing changed. Request the current selection again.")
+                version = self._script_revision
+                mode = access_mode(revision)
+                descriptions = {}
+                if mode == "control" or (mode == "selected" and
+                        any(current_id(self.hass, key).startswith("script.") for key in revision.get(CONTROL, ()))):
+                    if not self._script_listeners:
+                        self._script_listeners = [self.hass.bus.async_listen(event, self._script_changed)
+                                                  for event in ("service_registered", "service_removed")]
+                    if self.hass.services.has_service("script", "turn_on"):
+                        descriptions = await async_get_all_descriptions(self.hass)
+                if version == self._script_revision and self.catalog.entry.options is revision and not self.closed:
+                    self.catalog.descriptions = descriptions
+                    self._script_options = revision
 
     async def _action(self, msg):
         binding = msg.get("binding")
@@ -283,12 +329,23 @@ class DesktopBridge:
                 setattr(self, name, None)
         self.bindings = []
         self.watched_bindings.clear()
-        self.template_registry_ids.clear()
+        self.local_entities.clear()
+        self.registry_only_ids.clear()
         self.subscription_id = ""
         self.initial_snapshot = ""
         self.next_flush = 0
         self.dirty.clear()
         self.reindex = False
+
+    def _detail_entity(self, binding, kind):
+        # Re-read the live grant before and after awaiting a detail request.
+        entity_id, _ = self.catalog.resolve(binding)
+        row = self.catalog.row(binding)
+        if not row["available"] and not (
+            kind == "history" and row["domain"] in {"sensor", "number", "input_number", "counter"}
+        ):
+            raise DesktopError("The entity is unavailable.")
+        return entity_id
 
     def _safe_row(self, binding):
         if "template" in binding:
@@ -299,10 +356,14 @@ class DesktopBridge:
             except DesktopError as err:
                 return {"template_id": key, "available": False, "message": str(err)}
         try:
-            return self.catalog.row(binding, include_capabilities=True)
+            row = self.catalog.row(binding, include_capabilities=True)
+            if binding.get("prefer_local") and row.get("local_reading_id"):
+                row.pop("state", None)
+            return row
         except ValueError:
             # Echo only a binding the PC supplied. Do not reveal revoked entities.
-            return {**binding, "state": "unavailable", "available": False, "actions": [], "attributes": {}}
+            return {**{k: v for k, v in binding.items() if k in ("registry_id", "entity_id")},
+                    "state": "unavailable", "available": False, "actions": [], "attributes": {}}
 
     def _subscribe(self, identifier, bindings):
         if not isinstance(bindings, list) or len(bindings) > 128:
@@ -319,57 +380,89 @@ class DesktopBridge:
                     (binding.get("entity_id", ""), binding.get("registry_id", ""))):
                 raise DesktopError("Invalid entity binding.")
             cleaned.append({k: binding[k] for k in ("entity_id", "registry_id") if binding.get(k)})
+            if binding.get("prefer_local") is True:
+                cleaned[-1]["prefer_local"] = True
+        # Plan listeners from the full rows before reducing oversized wire rows.
+        # This keeps the affected widgets subscribed so they can recover.
+        rows, plan = self._plan_watch(cleaned)
+        chunks = list(self._chunks(rows))
         self._clear_subscription()
         self.subscription_id = identifier
         # A delta that overtakes a later snapshot chunk could restore an old value.
         self.initial_snapshot = identifier
         self.bindings = cleaned
-        rows = self._watch()
+        self._listen(*plan)
         if cleaned:
             self.registry_unlisten = self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._registry_changed)
-        return {"rows": rows}
+        return chunks
 
     def _watch(self):
+        rows, plan = self._plan_watch(self.bindings)
+        self._listen(*plan)
+        return rows
+
+    def _listen(self, watched, registry_only, local):
         if self.unlisten:
             self.unlisten()
             self.unlisten = None
+        self.watched_bindings = watched
+        self.registry_only_ids = registry_only
+        self.local_entities = local
+        if watched:
+            self.unlisten = async_track_state_change_event(self.hass, watched, self._changed)
+
+    def _plan_watch(self, bindings):
         rows = []
         # Only listen to entities actually shared with this PC.
-        self.watched_bindings = {}
-        self.template_registry_ids.clear()
+        watched, registry_only, local = {}, set(), set()
         ordinary = {}
-        for binding in self.bindings:
+        for binding in bindings:
             if "template" not in binding:
                 row = self._safe_row(binding)
                 ordinary[id(binding)] = row
-                if row.get("domain") not in (None, "action"):
-                    self.watched_bindings.setdefault(row["entity_id"], []).append(binding)
-        for binding in self.bindings:
+                if row.get("domain") == "action":
+                    continue
+                entity_id = row.get("entity_id")
+                if row.get("local_reading_id") and binding.get("prefer_local"):
+                    local.add(entity_id)
+                    continue
+                if "domain" not in row:
+                    # Keep the ordinary unavailable response, but listen for a saved
+                    # state-only entity's first reading if this PC may view it.
+                    try:
+                        entity_id, item = self.catalog.resolve(binding, include_disabled=True, allow_missing_state=True)
+                    except DesktopError:
+                        continue
+                    if item and item.disabled_by is not None:
+                        # A registry ID can resolve to a new name after a rename.
+                        # Track that name for re-enable events without reading its state.
+                        registry_only.add(entity_id)
+                        continue
+                watched.setdefault(entity_id, []).append(binding)
+        for binding in bindings:
             if "template" not in binding:
                 rows.append(ordinary[id(binding)])
                 continue
             try:
                 deps = desktop_templates.dependencies(binding["template"])
-                if len(self.watched_bindings.keys() | set(deps)) > 128:
+                if len(watched.keys() | set(deps)) > 128:
                     raise DesktopError("Widget templates and readings can watch up to 128 entities per home.")
                 if not view_all(self.catalog.entry.options):
-                    items = [self.catalog.resolve({"entity_id": entity_id}, include_disabled=True)[1]
+                    items = [self.catalog.resolve({"entity_id": entity_id}, include_disabled=True, allow_missing_state=True)[1]
                              for entity_id in deps]
                     if any(item and item.disabled_by is not None for item in items):
                         # Re-check when a shared entity is enabled. Start state listeners only
                         # once every dependency is usable and has passed the PC's grant check.
-                        self.template_registry_ids.update(deps)
+                        registry_only.update(deps)
                         raise DesktopError("This entity is unavailable.")
                 for entity_id in deps:
-                    self.watched_bindings.setdefault(entity_id, []).append(binding)
+                    watched.setdefault(entity_id, []).append(binding)
                 row = self._safe_row(binding)
             except DesktopError as err:
                 row = {"template_id": desktop_templates.template_key(binding["template"]),
                        "available": False, "message": str(err)}
             rows.append(row)
-        if self.watched_bindings:
-            self.unlisten = async_track_state_change_event(self.hass, self.watched_bindings, self._changed)
-        return rows
+        return rows, (watched, registry_only, local)
 
     @callback
     def _changed(self, event):
@@ -379,16 +472,34 @@ class DesktopBridge:
     @callback
     def _registry_changed(self, event):
         ids = {event.data.get("entity_id"), event.data.get("old_entity_id")} - {None}
-        if (self.watched_bindings.keys() & ids or self.template_registry_ids & ids
+        if (self.watched_bindings.keys() & ids or self.local_entities & ids or self.registry_only_ids & ids
                 or any(b.get("entity_id") in ids for b in self.bindings)):
             self.reindex = True
             self._schedule()
 
     @staticmethod
-    def _chunks(rows, *, budget=480_000):
+    def _chunks(rows, *, budget=480_000, search=False):
         chunk, size = [], 0
         for row in rows:
             row_size = len(json.dumps(row).encode()) + 2
+            if row_size > budget and row.get("domain") in ("input_select", "select"):
+                # The action carries the complete option list. Avoid sending a
+                # redundant, truncated attribute copy on very large selectors.
+                controls = row.get("actions") or row.get("capabilities", ())
+                if any(f.get("options") for control in controls for f in control["fields"]):
+                    row = row | {"attributes": {k: v for k, v in row["attributes"].items() if k != "options"}}
+                    row_size = len(json.dumps(row).encode()) + 2
+            if row_size > budget:
+                message = f"Too much data for {row.get('entity_id', 'this widget')}. Reduce its options."
+                if search:
+                    raise DesktopError(message)
+                # Use the same per-widget failure for snapshots and live changes.
+                row = {k: v for k, v in row.items() if k in ("entity_id", "registry_id", "template_id")}
+                row.update(available=False, state="unavailable", actions=[], attributes={}, message=message)
+                row_size = len(json.dumps(row).encode()) + 2
+            if "template_id" in row:
+                # A queued template is evaluated again under the send lock.
+                row_size = max(row_size, 13_000)
             if chunk and size + row_size > budget:
                 yield chunk
                 chunk, size = [], 0
@@ -416,6 +527,11 @@ class DesktopBridge:
                 return
             revision = self.catalog.entry.options
             changed, self.dirty = self.dirty, set()
+            if self.reindex or any(key.startswith("script.") for key in changed):
+                async with asyncio.timeout(15):
+                    await self._refresh_scripts(revision)
+                if identifier != self.subscription_id or self.closed:
+                    return
             if self.reindex:
                 self.reindex = False
                 rows = self._watch()

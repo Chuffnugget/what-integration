@@ -127,8 +127,10 @@ def render(catalog, source):
 
 
 def action_values(catalog, fields, data, expressions):
-    if not isinstance(expressions, dict) or not isinstance(data, dict) or len(expressions) > 16:
+    if not isinstance(expressions, dict) or not isinstance(data, dict):
         raise DesktopError("Invalid action templates.")
+    if len(expressions) > 16:
+        raise DesktopError("Use at most 16 action templates.")
     specs = {field["name"]: field for field in fields}
     resolved = dict(data)
     for key, source in expressions.items():

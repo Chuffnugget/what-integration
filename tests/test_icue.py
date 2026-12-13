@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 from test_protocol import SNAPSHOT
 from what_under_test.protocol import ProtocolError, StreamState, validate_message
+from what_under_test.icue_protocol import IcueIndex
 
 ICUE = {"enabled": True, "connected": True, "control_enabled": True, "status": "Connected", "devices": [
     {
@@ -18,6 +19,13 @@ ICUE = {"enabled": True, "connected": True, "control_enabled": True, "status": "
         "leds": [{"id": 11, "rgb": [255, 0, 0]}, {"id": 22, "rgb": [0, 0, 0]}],
         "properties": [{"id": 9, "name": "Battery level", "value": 87, "writable": False}],
     }]}
+
+def test_missing_led_color_keeps_led_identity():
+    device = copy.deepcopy(ICUE["devices"][0])
+    del device["leds"][0]["rgb"]
+    colors = IcueIndex([device]).colors["fixture"]
+    assert 11 in colors and colors[11] is None
+    assert colors[None] == (0, 0, 0)
 
 def test_icue_metadata_and_delta_retention():
     stream = StreamState()
@@ -72,6 +80,7 @@ def test_individual_light_commands_and_availability(monkeypatch):
             "LightEntityFeature": __import__("enum").IntFlag("LightEntityFeature", {"EFFECT": 4}),
         },
         "homeassistant.exceptions": {"HomeAssistantError": Error},
+        "homeassistant.helpers.device_registry": {"DeviceInfo": dict},
         "what_under_test.entity": {"WhatEntity": Base},
     }.items():
         module = types.ModuleType(name)
@@ -84,8 +93,40 @@ def test_individual_light_commands_and_availability(monkeypatch):
         async def run():
             coordinator = types.SimpleNamespace(parent_device_id="ha-parent-id", data={"icue": copy.deepcopy(ICUE)}, last_update_success=True,
                 entry=types.SimpleNamespace(unique_id="pc"), hello={"name": "DESKTOP-PC"}, client=types.SimpleNamespace(command=AsyncMock()))
+            coordinator.icue_index = IcueIndex(coordinator.data["icue"]["devices"])
+            coordinator.changed_modules = {"icue"}
             light = module.IcueLight(coordinator, ICUE["devices"][0], 22)
             assert light.available and not light._attr_entity_registry_enabled_default
+            first = module.IcueLight(coordinator, ICUE["devices"][0], 11)
+            whole = module.IcueLight(coordinator, ICUE["devices"][0])
+            lights = [first, light, whole]
+            writes = []
+            for item in lights:
+                item.async_write_ha_state = lambda e=item: writes.append(e.led)
+                item._handle_coordinator_update()
+            changed = copy.deepcopy(ICUE["devices"])
+            changed[0]["leds"][0]["rgb"] = [1, 2, 3]
+            coordinator.icue_index = IcueIndex(changed)
+            writes.clear()
+            for item in lights:
+                item._handle_coordinator_update()
+                item._handle_coordinator_update()
+            assert writes == [11, None] and whole.channels == (0, 1, 2)
+            coordinator.changed_modules = {"app"}
+            index = coordinator.icue_index
+            coordinator.icue_index = None  # access to a device or RGB row must fail the test
+            for item in lights:
+                item._handle_coordinator_update()
+            coordinator.icue_index = index
+            coordinator.last_update_success = False
+            for item in lights:
+                item._handle_coordinator_update()
+            assert writes[-3:] == [11, 22, None]
+            coordinator.last_update_success = True
+            writes.clear()
+            for item in lights:
+                item._handle_coordinator_update()
+            assert writes == [11, 22, None]
             await light.async_turn_on(rgb_color=(255, 0, 0), brightness=128)
             coordinator.client.command.assert_awaited_once_with(
                 "icue_colors",

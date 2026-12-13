@@ -13,7 +13,25 @@ if 'what_under_test' not in sys.modules:
     package = types.ModuleType('what_under_test')
     package.__path__ = [str(PACKAGE)]
     sys.modules[package.__name__] = package
-from what_under_test.protocol import ProtocolError, fingerprint_bytes, validate_message
+from what_under_test.protocol import FLUX_OPERATIONS, ProtocolError, fingerprint_bytes, validate_message
+
+
+def test_flux_capabilities_filter_future_actions():
+    flux = {"extended_enabled": True, "control_enabled": True, "available": True,
+            "actions": [*FLUX_OPERATIONS, "new_action"]}
+    assert validate_message(SNAPSHOT | {"flux": flux}, "snapshot")["flux"]["actions"] == list(FLUX_OPERATIONS)
+    assert "flux" not in validate_message(SNAPSHOT.copy(), "snapshot")
+
+
+@pytest.mark.parametrize("change", [
+    {"control_enabled": 1}, {"extended_enabled": "true"}, {"available": None}, {"actions": "warmer"},
+    {"actions": [None]}, {"actions": ["warmer", "warmer"]}, {"actions": ["x" * 65]},
+    {"actions": [f"action_{n}" for n in range(33)]},
+])
+def test_flux_rejects_invalid_capabilities(change):
+    flux = {"extended_enabled": True, "control_enabled": True, "available": True, "actions": []}
+    with pytest.raises(ProtocolError, match="f.lux"):
+        validate_message(SNAPSHOT | {"flux": flux | change}, "snapshot")
 
 SNAPSHOT = {'type': 'snapshot', 'protocol': 2, 'device_id': 'pc-1', 'healthy': True, 'hwinfo_enabled': True, 'windows_healthy': True,
             'status': 'Connected', 'sample_time': 1700000000, 'sample_age': 1, 'publish_seconds': 5, 'license': 'pro',
@@ -32,6 +50,98 @@ SNAPSHOT = {'type': 'snapshot', 'protocol': 2, 'device_id': 'pc-1', 'healthy': T
 
 def test_valid_snapshot():
     assert validate_message(copy.deepcopy(SNAPSHOT), 'snapshot', 'pc-1')['healthy']
+
+
+@pytest.mark.parametrize("size", [1, 128, 129, 512])
+def test_profile_reading_ids_round_trip_across_deltas(size):
+    from what_under_test.protocol import StreamState
+
+    key = "x" * size
+    frame = copy.deepcopy(SNAPSHOT) | {"sequence": 1, "selected_sensor_ids": [key]}
+    frame["sensors"][0]["id"] = key
+    stream = StreamState(metadata_deltas=True)
+    baseline = stream.accept(frame, "pc-1", True)
+    assert list(baseline.readings) == [key]
+    removed = stream.accept(SNAPSHOT | {"type": "delta", "sequence": 2, "base_sequence": 1,
+                                        "sensors": [], "removed": [key]}, "pc-1", True)
+    assert not removed.readings
+    assert removed["selected_sensor_ids"] == [key]
+
+
+@pytest.mark.parametrize("size", [0, 513])
+def test_profile_reading_ids_have_one_bound(size):
+    from what_under_test.protocol import StreamState
+
+    invalid = "x" * size
+    with pytest.raises(ProtocolError):
+        validate_message(copy.deepcopy(SNAPSHOT) | {"selected_sensor_ids": [invalid]}, "snapshot")
+    frame = copy.deepcopy(SNAPSHOT)
+    frame["sensors"][0]["id"] = invalid
+    with pytest.raises(ProtocolError):
+        validate_message(frame, "snapshot")
+    stream = StreamState(metadata_deltas=True)
+    stream.accept(copy.deepcopy(SNAPSHOT) | {"sequence": 1}, "pc-1", True)
+    with pytest.raises(ProtocolError):
+        stream.accept(SNAPSHOT | {"type": "delta", "sequence": 2, "base_sequence": 1,
+                                  "sensors": [], "removed": [invalid]}, "pc-1", True)
+    assert stream.sequence == 1
+
+
+VOICEMEETER = {"enabled": True, "connected": True, "control_enabled": True, "cloud": False,
+               "edition": "Banana", "version": "2.1.2.2",
+               "channels": [{"id": "strip_0", "name": "Microphone", "gain": -8.5, "muted": False}]}
+
+VM_SOLO = {"id": "solo", "name": "Solo", "type": "switch", "value": False}
+VM_EQ = {"id": "eq_low", "name": "Low EQ", "type": "number", "value": 2.5,
+         "min": -12, "max": 12, "step": 0.1, "unit": "dB"}
+
+
+def test_voicemeeter_discovery_handles_legacy_future_and_private_mixers():
+    from what_under_test.voicemeeter_protocol import index_controls
+    mixer = copy.deepcopy(VOICEMEETER)
+    assert set(index_controls(mixer)) == {("strip_0", "gain"), ("strip_0", "mute")}
+    channel = mixer["channels"][0]
+    channel["controls"] = [VM_SOLO, VM_EQ, {"type": "future_control", "id": "future"}]
+    validate_message(copy.deepcopy(SNAPSHOT) | {"voicemeeter": mixer}, "snapshot")
+    index = index_controls(mixer)
+    assert index["strip_0", "eq_low"] == ("Microphone", VM_EQ)
+    assert ("strip_0", "future") not in index
+    for permission in ("enabled", "connected", "control_enabled"):
+        assert index_controls(mixer | {permission: False}) == {}
+
+
+@pytest.mark.parametrize("controls", [
+    {}, [VM_SOLO] * 129, [None], [VM_SOLO, VM_SOLO], [VM_SOLO | {"id": "gain"}],
+    [VM_SOLO | {"id": "mute"}], [VM_SOLO | {"id": "strip[0].solo"}], [VM_SOLO | {"name": ""}],
+    [VM_SOLO | {"value": 1}], [VM_EQ | {"step": 0}], [VM_EQ | {"min": 14}],
+    [VM_EQ | {"value": 13}], [VM_EQ | {"value": True}], [VM_EQ | {"unit": []}],
+    [VM_EQ | {"max": float("inf")}], [VM_EQ | {"value": float("nan")}],
+])
+def test_voicemeeter_invalid_capabilities(controls):
+    mixer = copy.deepcopy(VOICEMEETER)
+    mixer["channels"][0]["controls"] = controls
+    with pytest.raises(ProtocolError):
+        validate_message(copy.deepcopy(SNAPSHOT) | {"voicemeeter": mixer}, "snapshot")
+
+
+def test_voicemeeter_snapshot_and_disabled_mixer():
+    frame = copy.deepcopy(SNAPSHOT)
+    frame["sensors"][0].update(source="voicemeeter", id="voicemeeter_strip_0_gain", unit="dB", value=-8.5)
+    frame["voicemeeter"] = copy.deepcopy(VOICEMEETER)
+    assert validate_message(frame, "snapshot")["sensors"][0]["source"] == "voicemeeter"
+    frame["voicemeeter"].update(enabled=False, connected=False, control_enabled=False, channels=[])
+    assert not validate_message(frame, "snapshot")["voicemeeter"]["channels"]
+    frame["voicemeeter"] = dict.fromkeys(("enabled", "connected", "control_enabled", "cloud"), False)
+    validate_message(frame, "snapshot")
+
+
+@pytest.mark.parametrize("field,value", [("id", "strip_8"), ("id", "bus_-1"), ("gain", False),
+                                         ("gain", float("nan")), ("gain", 13), ("muted", 1)])
+def test_voicemeeter_malformed_channel(field, value):
+    mixer = copy.deepcopy(VOICEMEETER)
+    mixer["channels"][0][field] = value
+    with pytest.raises(ProtocolError):
+        validate_message(copy.deepcopy(SNAPSHOT) | {"voicemeeter": mixer}, "snapshot")
 
 @pytest.mark.parametrize(
     'field,value',
@@ -103,7 +213,7 @@ def test_invalid_typed_readings(changes):
         validate_message(data, "snapshot")
 
 
-@pytest.mark.parametrize("changes", [{"source": "invented"}, {"kind": "gauge"}, {"state_class": "total"}])
+@pytest.mark.parametrize("changes", [{"source": "invented"}, {"kind": "gauge"}, {"state_class": "future_class"}])
 def test_readings_from_newer_apps_are_skipped(changes):
     data = copy.deepcopy(SNAPSHOT)
     data["sensors"].append(dict(data["sensors"][0], id="new_reading", **changes))

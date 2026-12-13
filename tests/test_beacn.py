@@ -93,11 +93,19 @@ def beacn(monkeypatch):
     sys.modules.pop("what_under_test.beacn", None)
 
 def coordinator():
-    return types.SimpleNamespace(
+    c = types.SimpleNamespace(
         data={"beacn": copy.deepcopy(STATE)},
+        changed_modules={"beacn"},
         last_update_success=True,
         client=types.SimpleNamespace(command=AsyncMock(return_value={"ok": True})),
     )
+    index_controls(c)
+    return c
+
+def index_controls(c):
+    rows = c.data["beacn"].get("controls", [])
+    c.beacn_controls = {row["id"]: row for row in rows}
+    c.beacn_topology = frozenset((row["kind"], row["id"]) for row in rows)
 
 def test_observed_state_and_once_only_dispatch(beacn):
     async def run():
@@ -154,14 +162,52 @@ def test_discovery_reconnect_and_cleanup(beacn):
     listeners[0]()
     assert len(added) == 1
     c.data["beacn"] = {"enabled": False}
+    index_controls(c)
     listeners[0]()
     assert not added[0].available
     c.data["beacn"] = copy.deepcopy(STATE)
+    index_controls(c)
     listeners[0]()
     assert len(added) == 1 and added[0].available
     c.data["beacn"]["controls"].append({**CONTROLS[0], "id": "volume_3"})
+    index_controls(c)
     listeners[0]()
     assert len(added) == 2
+
+def test_beacn_updates_only_changed_controls_and_connection(beacn):
+    c = coordinator()
+    rows = c.data["beacn"]["controls"]
+    entities = [beacn.BeacnNumber(c, rows[0]), beacn.BeacnSwitch(c, rows[1])]
+    writes = []
+    for entity in entities:
+        entity.async_write_ha_state = lambda e=entity: writes.append(e.control_id)
+        entity._handle_coordinator_update()
+    writes.clear()
+    c.data["beacn"]["controls"] = [row | {"value": 50} if row["kind"] == "number" else row for row in rows]
+    index_controls(c)
+    for entity in entities:
+        entity._handle_coordinator_update()
+        entity._handle_coordinator_update()
+    assert writes == ["volume_2"]
+    # No descriptor lookup at all on an unrelated coordinator frame.
+    class NoLookups(dict):
+        def get(self, key, default=None):
+            raise AssertionError("BEACN accessed an unchanged control")
+    controls = c.beacn_controls
+    c.beacn_controls = NoLookups()
+    c.changed_modules = {"app"}
+    for entity in entities:
+        entity._handle_coordinator_update()
+    c.beacn_controls = controls
+    c.last_update_success = False
+    for entity in entities:
+        entity._handle_coordinator_update()
+    assert writes[-2:] == ["volume_2", "mute_2"]
+    writes.clear()
+    c.last_update_success = True
+    for entity in entities:
+        entity._handle_coordinator_update()
+    assert writes == ["volume_2", "mute_2"]
 
 def test_beacn_sensor_catalogue_readings():
     frame = copy.deepcopy(test_protocol.SNAPSHOT)

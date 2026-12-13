@@ -4,9 +4,10 @@ import time
 
 from homeassistant.components.sensor import RestoreSensor, SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.const import EntityCategory
-from homeassistant.core import callback
 
 from .entity import WhatEntity
+from .reading_platform import setup_readings
+from .const import ReadingContext
 from .connection_info import APP_SENSORS, CONNECTION_SENSORS, connection_info
 from .app_entity import AppEntity
 
@@ -50,27 +51,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     from .wallpaper import WallpaperStatus, WallpaperCurrent
     async_add_entities([WallpaperStatus(coordinator), WallpaperCurrent(coordinator)])
     async_add_entities([DisplayArrangement(coordinator), CleanupStatus(coordinator)])
-    known = set()
-    discovery_started = False
-
-    @callback
-    def add_new():
-        nonlocal discovery_started
-        entities = []
-        candidates = getattr(coordinator, "added_ids", coordinator.readings.keys()) if discovery_started else coordinator.readings.keys()
-        discovery_started = True
-        for identifier in candidates:
-            row = coordinator.readings.get(identifier)
-            if row is None or identifier in APP_SENSORS:
-                continue
-            if identifier not in known and row["kind"] != "binary":
-                known.add(identifier)
-                entities.append(HardwareSensor(coordinator, identifier, row))
-        if entities:
-            async_add_entities(entities)
-
-    entry.async_on_unload(coordinator.async_add_listener(add_new))
-    add_new()
+    setup_readings(entry, async_add_entities, HardwareSensor, exclude=APP_SENSORS)
     async_add_entities([StatusSensor(coordinator), LicenceSensor(coordinator)])
 
 
@@ -82,12 +63,17 @@ class HardwareSensor(WhatEntity, SensorEntity):
             f"{'Windows ' if row['source'] == 'windows' else ''}{row['group']} {row['name']}".strip(),
         )
         self.identifier = identifier
+        self.coordinator_context = ReadingContext(identifier)
         unit, device_class = UNITS.get(row["unit"], (row["unit"] or None, None))
         self._attr_native_unit_of_measurement = unit
-        # Temperature differences do not use the offset in Celsius/Fahrenheit conversion.
-        # Keep the existing Celsius unit and history, without HA's absolute-temperature conversion.
-        if row["source"] == "coretemp" and identifier.endswith("_distance_to_tjmax"):
-            device_class = None
+        self._hwinfo_temperature = row["source"] == "hwinfo" and device_class == SensorDeviceClass.TEMPERATURE
+        if self._hwinfo_temperature:
+            # Older Windows builds only sent the display label.
+            if row.get("temperature_delta", row["name"].casefold().endswith("distance to tjmax")) is True:
+                device_class = SensorDeviceClass.TEMPERATURE_DELTA
+        elif (row["source"] == "coretemp" and identifier.endswith("_distance_to_tjmax")
+              and device_class == SensorDeviceClass.TEMPERATURE):
+            device_class = SensorDeviceClass.TEMPERATURE_DELTA
         self._attr_device_class = device_class
         self._kind = row["kind"]
         self._percentage = self._kind == "number" and unit == "%"
@@ -102,6 +88,15 @@ class HardwareSensor(WhatEntity, SensorEntity):
             self._attr_native_unit_of_measurement = None
         # Prevent silently changing the meaning/unit of existing history.
         self._original_unit = row["unit"]
+
+    @property
+    def device_class(self):
+        if self._hwinfo_temperature:
+            # A cached catalogue can arrive before the newly upgraded PC takes a live sample.
+            row = self.coordinator.readings.get(self.identifier)
+            if row and isinstance(delta := row.get("temperature_delta"), bool):
+                return SensorDeviceClass.TEMPERATURE_DELTA if delta else SensorDeviceClass.TEMPERATURE
+        return self._attr_device_class
 
     @property
     def available(self):
@@ -216,6 +211,7 @@ class CleanupStatus(WhatEntity, SensorEntity):
 
     def __init__(self, coordinator):
         super().__init__(coordinator, "entity_cleanup", "Entity cleanup")
+        self.coordinator_context = coordinator.entity_maintenance
 
     @property
     def native_value(self):

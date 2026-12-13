@@ -20,13 +20,17 @@ def test_reading_module(source):
     assert module_for("opaque", {"opaque": {"source": source}}) == source
 
 def test_entity_identity_and_module_device(monkeypatch):
+    class DeviceInfo(dict):
+        def __setitem__(self, key, value):
+            raise AssertionError("Set device information at construction time")
+
     class Base:
         def __init__(self, c):
             self.coordinator = c
     for name, values in {
         "homeassistant": {},
         "homeassistant.helpers": {},
-        "homeassistant.helpers.device_registry": {"DeviceInfo": dict},
+        "homeassistant.helpers.device_registry": {"DeviceInfo": DeviceInfo},
         "homeassistant.helpers.update_coordinator": {"CoordinatorEntity": Base},
     }.items():
         m = types.ModuleType(name)
@@ -46,6 +50,7 @@ def test_entity_identity_and_module_device(monkeypatch):
         assert entity._attr_device_info["identifiers"] == {("what", "pc-stable_module_hwinfo")}
         assert entity._attr_device_info["name"] == "WHAT · DESKTOP-PC · HWiNFO"
         assert entity._attr_device_info["via_device_id"] == "ha-parent-id"
+        assert "via_device_id" not in module.WhatEntity(c, "connection", "Connection")._attr_device_info
         assert entity._attr_name == "CPU P-core 5 clock"
         from what_under_test.device_groups import MODULES
         for source, label in MODULES.items():
@@ -66,6 +71,7 @@ def coordinator():
 
 def entity(identifier, domain="sensor", entry="entry", platform="what"):
     return types.SimpleNamespace(
+        id="registry_" + identifier,
         entity_id=domain + "." + identifier,
         unique_id="pc_" + identifier,
         config_entry_id=entry,
@@ -111,7 +117,7 @@ def test_cleanup_refuses_incomplete_or_stale_selection(state):
     with pytest.raises(ValueError):
         cleanup_candidates(c, [entity("old")])
 
-@pytest.mark.parametrize("value", [None, {}, ["same", "same"], [""], [1], ["x" * 129]])
+@pytest.mark.parametrize("value", [None, {}, ["same", "same"], [""], [1], ["x" * 513]])
 def test_bad_selection_catalogue(value):
     with pytest.raises(test_protocol.ProtocolError):
         test_protocol.validate_message(

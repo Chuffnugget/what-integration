@@ -1,3 +1,20 @@
+recorder_exclusions:
+  name: Generate Recorder exclusions
+  description: Preview YAML to stop recording history for selected sensors while keeping live readings. Requires administrator access. No settings change when you run this action.
+  fields:
+    sensors:
+      name: WHAT sensors
+      description: Choose sensors from one or more PCs. The preview uses their current entity IDs.
+      required: true
+      selector:
+        entity:
+          multiple: true
+          filter:
+            integration: what
+            domain:
+              - sensor
+              - binary_sensor
+
 run_command:
   name: Run Windows command
   description: Execute a shell command as the PC's current user. Requires PC-side permission and Home Assistant administrator access. Does not retry. Output may appear in automation traces.

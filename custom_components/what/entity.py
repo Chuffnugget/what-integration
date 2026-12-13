@@ -32,6 +32,13 @@ TRANSLATED_ENTITIES = frozenset({
     "entity_cleanup",
     "entity_cleanup_preview",
     "entity_cleanup_remove",
+    "flux_brighter",
+    "flux_cooler",
+    "flux_dimmer",
+    "flux_toggle_darkroom",
+    "flux_toggle_disable",
+    "flux_toggle_grayscale",
+    "flux_warmer",
     "license",
     "published_entities",
     "source_problem",
@@ -61,6 +68,9 @@ TRANSLATED_ENTITIES = frozenset({
 class WhatEntity(CoordinatorEntity):
     _attr_has_entity_name = True
 
+    async def async_update(self) -> None:
+        """Keep the last pushed state on manual refresh. WHAT has no poll endpoint."""
+
     def _handle_coordinator_update(self):
         identifier = getattr(self, "identifier", None)
         if (identifier is None or not self.coordinator.last_update_success
@@ -84,7 +94,5 @@ class WhatEntity(CoordinatorEntity):
             manufacturer="WHAT",
             model=MODULES.get(module, "Windows PC"),
             sw_version=coordinator.hello["app_version"],
+            **({"via_device_id": coordinator.parent_device_id} if module else {}),
         )
-
-        if module:
-            self._attr_device_info["via_device_id"] = coordinator.parent_device_id

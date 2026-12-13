@@ -17,7 +17,7 @@ def state(coordinator):
 
 async def send(coordinator, identifier, value=None):
     s = state(coordinator)
-    c = next((c for c in s.get("controls", []) if c["id"] == identifier), {})
+    c = coordinator.beacn_controls.get(identifier, {})
     if (
         not coordinator.last_update_success
         or not all(s.get(k) for k in ("enabled", "ready", "control_enabled"))
@@ -68,12 +68,13 @@ class BeacnEntity(WhatEntity):
     def __init__(self, coordinator, control):
         super().__init__(coordinator, "beacn_" + control["id"], "BEACN " + control["name"])
         self.control_id = control["id"]
+        self.control_kind = control["kind"]
+        self._previous_state = None
+        self._previous_online = None
     @property
     def control(self):
-        return next(
-            (c for c in state(self.coordinator).get("controls", []) if c["id"] == self.control_id),
-            {},
-        )
+        row = self.coordinator.beacn_controls.get(self.control_id)
+        return row if row and row["kind"] == self.control_kind else {}
     @property
     def available(self):
         s = state(self.coordinator)
@@ -84,12 +85,13 @@ class BeacnEntity(WhatEntity):
         )
     @callback
     def _handle_coordinator_update(self):
-        if (
-            "beacn" in getattr(self.coordinator, "changed_modules", {"beacn"})
-            or self.available != getattr(self, "_previous_available", None)
-            or getattr(self.coordinator, "force_entity_update", False)
-        ):
-            self._previous_available = self.available
+        online = self.coordinator.last_update_success
+        if self._previous_online == online and "beacn" not in self.coordinator.changed_modules:
+            return
+        self._previous_online = online
+        current = (self.available, self.control)
+        if current != self._previous_state:
+            self._previous_state = current
             self.async_write_ha_state()
 
 class BeacnNumber(BeacnEntity, NumberEntity):
@@ -162,11 +164,16 @@ class BeacnStatus(WhatEntity, SensorEntity):
 def discover_beacn(entry, async_add_entities, kind):
     coordinator = entry.runtime_data
     known = set()
+    topology = None
     classes = {"number": BeacnNumber, "select": BeacnSelect, "switch": BeacnSwitch, "button": BeacnButton}
     @callback
     def update():
+        nonlocal topology
+        if topology is coordinator.beacn_topology:
+            return
+        topology = coordinator.beacn_topology
         additions = []
-        for c in state(coordinator).get("controls", []):
+        for c in coordinator.beacn_controls.values():
             if c["kind"] == kind and c["id"] not in known:
                 known.add(c["id"])
                 additions.append(classes[kind](coordinator, c))

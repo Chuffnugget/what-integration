@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import json
 import logging
 import uuid
 import time
@@ -10,9 +11,15 @@ import time
 import aiohttp
 from yarl import URL
 
-from .protocol import MAX_MESSAGE, StreamState, ProtocolError, decode_json, fingerprint_bytes, validate_message
+from .protocol import MAX_MESSAGE, MAX_READING_ID, StreamState, ProtocolError, decode_json, fingerprint_bytes, validate_message
 
 _LOGGER = logging.getLogger(__name__)
+MAX_COMMAND_BYTES = 32_768
+
+
+def encode_payload(message: dict) -> bytes:
+    """Encode the WebSocket text or signed MQTT body with identical UTF-8 bytes."""
+    return json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +85,8 @@ class WhatClient:
                 "protocol": 2,
                 "token": self.token,
                 "delta_v1": True,
+                "metadata_delta_v1": True,
+                "flux_delta_v1": True,
                 "commands_v1": True,
                 "command_deadline_v1": True,
                 "ui_feedback_v1": True,
@@ -94,7 +103,10 @@ class WhatClient:
         self.ui_feedback = hello.get("ui_feedback_v1") is True
         self.transport_switch = hello.get("transport_switch_v1") is True
         self.desktop_enabled = bool(self.desktop_factory and hello.get("desktop_v1") is True)
-        self.stream = StreamState()
+        self.stream = StreamState(
+            metadata_deltas=self.deltas and hello.get("metadata_delta_v1") is True,
+            flux_deltas=self.deltas and hello.get("flux_delta_v1") is True,
+        )
         data = await self.receive_snapshot()
         return hello, data
 
@@ -137,7 +149,8 @@ class WhatClient:
             if isinstance(message, dict) and message.get("type") == "desktop_request":
                 if self.desktop_bridge is None:
                     raise ProtocolError("Desktop session has not been activated")
-                self.desktop_bridge.submit(message)
+                async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                    await self.desktop_bridge.submit(message)
                 continue
             if isinstance(message, dict) and message.get("type") == "ui_probe":
                 # A reply confirms HA processed the connection, including over
@@ -148,7 +161,7 @@ class WhatClient:
                         or len(identifier) != 32
                         or any(c not in "0123456789abcdef" for c in identifier)
                         or not isinstance(keys, list) or len(keys) > 16
-                        or any(not isinstance(key, str) or not 1 <= len(key) <= 256 for key in keys)):
+                        or any(not isinstance(key, str) or not 1 <= len(key) <= MAX_READING_ID for key in keys)):
                     raise ProtocolError("Invalid UI feedback request")
                 entities = self.entity_resolver(keys) if self.entity_resolver else []
                 async with asyncio.timeout(max(0, deadline - time.monotonic())):
@@ -241,17 +254,23 @@ class WhatClient:
         _LOGGER.debug("WHAT %s: sending %s command %s", self.device_id, action, identifier)
         try:
             async with asyncio.timeout(timeout):
-                await self.ws.send_json(
-                    {
-                        "type": "command",
-                        "id": identifier,
-                        "action": action,
-                        "args": args or {},
-                        **({"deadline_ms": int((time.monotonic() - self.command_clock + min(timeout, 30)) * 1000)}
-                           if self.command_clock is not None
-                           else {"expires_at": int((time.time() + min(timeout, 30)) * 1000)}),
-                    },
-                )
+                command = {
+                    "type": "command",
+                    "id": identifier,
+                    "action": action,
+                    "args": args or {},
+                    **({"deadline_ms": int((time.monotonic() - self.command_clock + min(timeout, 30)) * 1000)}
+                       if self.command_clock is not None
+                       else {"expires_at": int((time.time() + min(timeout, 30)) * 1000)}),
+                }
+                encoded = encode_payload(command)
+                if len(encoded) > MAX_COMMAND_BYTES:
+                    raise ConnectionError("Command exceeds the 32,768-byte limit. Shorten the text or links and try again.")
+                if hasattr(self.ws, "send_str"):
+                    await self.ws.send_str(encoded.decode("utf-8"))
+                else:
+                    # The MQTT adapter signs the compact body before publishing.
+                    await self.ws.send_json(command)
                 result = await future
             _LOGGER.debug("WHAT %s: %s command %s %s after %.3fs", self.device_id, action, identifier,
                           "accepted" if result["ok"] else "rejected", time.monotonic() - started)

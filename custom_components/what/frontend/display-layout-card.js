@@ -4,12 +4,35 @@ const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;",
 const fields = ["id", "group", "x", "y", "width", "height", "rotation", "refresh"];
 export const layoutOf = monitors => monitors.filter(m => m.enabled).map(m => Object.fromEntries(fields.filter(k => m[k] !== undefined).map(k => [k, m[k]])));
 export const signature = monitors => JSON.stringify(monitors.map(m => [m.id, m.connected, m.enabled, ...fields.slice(1).map(k => m[k])]).sort((a,b) => a[0].localeCompare(b[0])));
+// Windows may choose any member ID to name a mirrored group on readback.
+function groupOwners(rows) {
+  const owners = new Map();
+  for (const row of rows) {
+    if (row.enabled === false) continue;
+    const owner = owners.get(row.group);
+    if (!owner || row.id < owner) owners.set(row.group, row.id);
+  }
+  return owners;
+}
+const geometryFields = ["x", "y", "width", "height", "rotation"];
+function matchesLayout(wanted, actual, allowDriverRefresh = false) {
+  if (wanted.length !== actual.length) return false;
+  const wantedGroups = groupOwners(wanted), actualGroups = groupOwners(actual);
+  const byId = new Map(actual.map(row => [row.id, row]));
+  return wanted.every(row => {
+    const current = byId.get(row.id);
+    return current && wantedGroups.get(row.group) === actualGroups.get(current.group)
+      && geometryFields.every(key => current[key] === row[key])
+      && ((allowDriverRefresh && !row.refresh) || Math.abs((row.refresh || 0) - (current.refresh || 0)) <= 0.05);
+  });
+}
 // Match the Windows backend's refresh tolerance; disabled-mode telemetry is not an arrangement change.
 export function sameArrangement(a,b) {
   const sorted=rows=>[...rows].sort((x,y)=>x.id.localeCompare(y.id));a=sorted(a);b=sorted(b);
+  const aGroups=groupOwners(a), bGroups=groupOwners(b);
   return a.length===b.length && a.every((m,i)=>{const n=b[i];
     if(m.id!==n.id || !!m.enabled!==!!n.enabled || !!m.connected!==!!n.connected)return false;
-    return !m.enabled || (fields.filter(k=>k!=="refresh").every(k=>m[k]===n[k]) && Math.abs((m.refresh||0)-(n.refresh||0))<=0.05);
+    return !m.enabled || (aGroups.get(m.group)===bGroups.get(n.group) && geometryFields.every(k=>m[k]===n[k]) && Math.abs((m.refresh||0)-(n.refresh||0))<=0.05);
   });
 }
 export function normalise(monitors, primary) {
@@ -80,14 +103,22 @@ class WhatDisplayLayoutCard extends HTMLElement {
   static getStubConfig(hass){return {entity:Object.keys(hass.states).find(id=>id.startsWith("sensor.") && Array.isArray(hass.states[id].attributes.monitors) && "layout_editor" in hass.states[id].attributes) || "sensor.your_pc_display_arrangement"};}
   static getConfigElement(){return document.createElement("what-display-layout-editor");}
   set hass(hass){
-    this._hass=hass;const state=hass.states[this._config?.entity];this._state=state;
-    const monitors=state?.attributes.monitors || [],next=signature(monitors),changed=!sameArrangement(monitors,this._incomingMonitors||[]) || JSON.stringify(monitors.map(m=>[m.id,m.name,m.modes]))!==this._metadata;
-    this._incomingMonitors=copy(monitors);this._metadata=JSON.stringify(monitors.map(m=>[m.id,m.name,m.modes]));
-    this._incoming=next;
+    this._hass=hass;
+    const state=hass.states[this._config?.entity];
+    // Home Assistant can change the user's role without changing sensor state.
+    const adminDenied=hass.user?.is_admin===false;
+    if(state===this._state && this._base && adminDenied===this._adminDenied)return;
+    this._adminDenied=adminDenied;
+    this._state=state;
+    const monitors=state?.attributes.monitors || [];
+    const metadata=JSON.stringify(monitors.map(m=>[m.id,m.name,m.modes]));
+    const changed=!sameArrangement(monitors,this._incomingMonitors||[]) || metadata!==this._metadata;
+    this._incomingMonitors=monitors;
+    this._metadata=metadata;
     if(!this._base || (!this._dirty && !this._drag && !this._pending && changed))this.reload(false);
     else if(changed && this._dirty && !this._pending)this._conflict=!sameArrangement(monitors,this._baseMonitors);
     const settled=this.reconcileReadback();
-    const status=JSON.stringify([state?.state,state?.attributes.control_enabled,state?.attributes.busy,state?.attributes.pending,state?.attributes.layout_editor]);
+    const status=JSON.stringify([adminDenied,state?.state,state?.attributes.control_enabled,state?.attributes.busy,state?.attributes.pending,state?.attributes.layout_editor]);
     if(!this._drag){
       if(changed || settled)this.render();
       else if(status!==this._status)this.updateStatus();
@@ -96,17 +127,33 @@ class WhatDisplayLayoutCard extends HTMLElement {
   }
   connectedCallback(){this._observer=new ResizeObserver(entries=>{const width=entries[0].contentRect.width;if(Math.abs(width-(this._observedWidth||0))<1)return;this._observedWidth=width;if(!this._drag)this.render();});this._observer.observe(this);this.armReadbackTimeout();this.render();}
   disconnectedCallback(){this._observer?.disconnect();clearTimeout(this._readbackTimer);this._drag=null;}
-  get editable(){const a=this._state?.attributes;return !!a && !["unavailable","unknown"].includes(this._state.state) && a.control_enabled===true && a.layout_editor===true && !a.pending && !this._pending;}
-  get writable(){const a=this._state?.attributes;return !!a && !["unavailable","unknown"].includes(this._state.state) && a.control_enabled===true && a.layout_editor===true && !a.busy && !a.pending && !this._pending;}
+  get editable(){const a=this._state?.attributes;return !this._adminDenied && !!a && !["unavailable","unknown"].includes(this._state.state) && a.control_enabled===true && a.layout_editor===true && !a.pending && !this._pending;}
+  get writable(){return this.editable && !this._state.attributes.busy;}
+  get statusMessage(){return this._adminDenied ? this.applyReason() : this._message || this.applyReason();}
   reload(draw=true){this._draft=copy(this._state?.attributes.monitors || []);this._baseMonitors=copy(this._draft);this._expected=layoutOf(this._draft);this._base=signature(this._draft);this._dirty=false;this._conflict=false;this._primary=this._draft.find(m=>m.enabled && m.primary)?.id || this._draft.find(m=>m.enabled)?.id;this._selected=this._draft.some(m=>m.id===this._selected)?this._selected:this._draft[0]?.id;this._message="";if(draw)this.render();}
-  edit(action){if(!this.editable)return;action();this._dirty=true;this._message="";this.render();}
+  updateDirty(){
+    this._dirty = this._draft.some(m => m.enabled) && !matchesLayout(normalise(this._draft, this._primary), this._expected);
+  }
+  edit(action){if(!this.editable)return;this._message="";action();this.updateDirty();this.render();}
   group(id){const selected=this._draft.find(m=>m.id===id);return this._draft.filter(m=>m.enabled && m.group===selected?.group);}
-  enable(id,x,y){const m=this._draft.find(m=>m.id===id);if(!m)return;m.enabled=true;m.group=m.id;m.width=m.width||1920;m.height=m.height||1080;m.rotation=m.rotation||1;m.x=Math.round(x??Math.max(0,...this._draft.filter(n=>n.enabled && n!==m).map(n=>n.x+n.width)));m.y=Math.round(y??0);if(!this._primary)this._primary=id;}
+  enable(id,x,y){
+    const m=this._draft.find(row=>row.id===id);
+    if(!m)return;
+    const others=this._draft.filter(row=>row.enabled && row!==m);
+    // A previous Duplicate edit may have moved a group’s owner into another
+    // group. Give every remaining group a distinct ID from its current members.
+    const owners=groupOwners(others);
+    for(const row of others)row.group=owners.get(row.group);
+    m.enabled=true;m.group=id;m.width=m.width||1920;m.height=m.height||1080;m.rotation=m.rotation||1;
+    m.x=Math.round(x??Math.max(0,...others.map(row=>row.x+row.width)));m.y=Math.round(y??0);
+    if(!this._primary)this._primary=id;
+  }
   disable(id){if(this._draft.filter(m=>m.enabled).length<=1){this._message="Keep at least one display enabled.";return;}const m=this._draft.find(m=>m.id===id);m.enabled=false;if(this._primary===id)this._primary=this._draft.find(n=>n.enabled)?.id;}
   viewport(){const active=this._draft.filter(m=>m.enabled);const width=Math.max(200,this.getBoundingClientRect().width-(this.getBoundingClientRect().width<=420?30:42)),height=300;const left=Math.min(0,...active.map(m=>m.x)),top=Math.min(0,...active.map(m=>m.y));const right=Math.max(1920,...active.map(m=>m.x+m.width)),bottom=Math.max(1080,...active.map(m=>m.y+m.height));const scale=Math.min((width-64)/(right-left),(height-64)/(bottom-top),.16);return {width,height,scale,x:(width-(right-left)*scale)/2-left*scale,y:(height-(bottom-top)*scale)/2-top*scale};}
   async apply(){
     if(!this.writable || this._conflict || !this._dirty)return;
     let rows;try{rows=validate(normalise(this._draft,this._primary));}catch(error){this._message=error.message;this.render();return;}
+    if(matchesLayout(rows,this._expected)){this._dirty=false;this.render();return;}
     this._requestedRows=rows;this._pending=true;this._message="Applying layout…";this.render();
     try{
       await this._hass.callService("what","apply_display_layout",{entity_id:this._config.entity,layout:rows,expected:this._expected});
@@ -127,11 +174,11 @@ class WhatDisplayLayoutCard extends HTMLElement {
     const apply=this.shadowRoot.querySelector('[data-action="apply"]');if(!apply){this.render();return;}
     for(const el of this.shadowRoot.querySelectorAll('[data-action]:not([data-action="reload"]):not([data-action="apply"]),[data-place],[data-move],[data-rotate],[data-field]:not([data-field="selected"]):not([data-field="relative"])'))el.disabled=!this.editable || (el.dataset.action==='primary' && this._selected===this._primary);
     apply.disabled=!this.writable||!this._dirty||this._conflict;
-    apply.title=this.applyReason();this.shadowRoot.querySelector('.footer .message').textContent=this._message||this.applyReason();
+    apply.title=this.applyReason();this.shadowRoot.querySelector('.footer .message').textContent=this.statusMessage;
   }
   requestedVisible(){
     const actual=layoutOf(this._state?.attributes.monitors||[]),wanted=this._requestedRows||[];
-    return actual.length===wanted.length && wanted.every(row=>{const current=actual.find(m=>m.id===row.id);return current && fields.filter(k=>k!=="refresh").every(k=>current[k]===row[k]) && (!row.refresh || Math.abs(row.refresh-(current.refresh||0))<=0.05);});
+    return matchesLayout(wanted,actual,true);
   }
   clearRequest(){
     clearTimeout(this._readbackTimer);
@@ -172,6 +219,7 @@ class WhatDisplayLayoutCard extends HTMLElement {
   }
   applyReason(){
     if(this._pending)return this._message||"Applying layout…";
+    if(this._adminDenied)return "Only a Home Assistant administrator can apply display layouts.";
     if(this._conflict)return "Windows changed while you were editing. Reload before applying.";
     if(!this.editable)return this._state?.attributes.pending?"Resolve display recovery in WHAT on the PC first.":"Enable Displays and Home Assistant display control in WHAT; the PC must be connected.";
     if(this._state?.attributes.busy)return "Windows is checking or changing displays. Your draft is kept; Apply will become available shortly.";
@@ -257,7 +305,7 @@ class WhatDisplayLayoutCard extends HTMLElement {
       ${selected?`<div class="details"><label>Selected display<select data-field="selected">${this._draft.map((m,i)=>`<option value="${m.id}" ${m.id===selected.id?"selected":""}>${i+1} · ${esc(m.name)}${m.enabled?"":" (inactive)"}</option>`).join("")}</select></label>
         <div class="actions">${!selected.enabled?`<button data-action="enable" ${disabled}>Enable / Extend desktop</button>`:`<button data-action="primary" ${disabled} ${selected.id===this._primary?"disabled":""}>${selected.id===this._primary?"Primary display":"Make primary"}</button><button data-action="rotate" ${disabled}>Rotate 90°</button><button data-action="disable" ${disabled}>Disable</button>${this.group(selected.id).length>1?`<button data-action="extend" ${disabled}>Stop duplicating</button>`:""}`}</div>
         ${selected.enabled?`${neighbours.length?`<div class="placement"><label>Place selected display next to<select data-field="relative">${neighbours.map(m=>`<option value="${m.id}" ${m.id===this._relative?"selected":""}>${esc(m.name)}</option>`).join("")}</select></label><div class="actions">${["left","right","above","below"].map(side=>`<button data-place="${side}" ${disabled}>${side[0].toUpperCase()+side.slice(1)}</button>`).join("")}</div></div>`:""}<div class="fields" style="margin-top:14px"><label>Resolution<select data-field="resolution" ${disabled}>${resolutions.map(value=>`<option value="${value}" ${value===currentMode?"selected":""}>${value.replace("x"," × ")}</option>`).join("")}</select></label><label>Refresh rate<select data-field="refresh" ${disabled}>${refreshes.map(value=>`<option value="${value}" ${value===(selected.refresh||0)?"selected":""}>${value?value+" Hz":"Driver default"}</option>`).join("")}</select></label><label>Orientation<select data-field="rotation" ${disabled}>${["Landscape","Portrait (90°)","Landscape flipped","Portrait (270°)"].map((label,i)=>`<option value="${i+1}" ${i+1===selected.rotation?"selected":""}>${label}</option>`).join("")}</select></label><label>Duplicate another display<select data-field="duplicate" ${disabled}><option value="">Choose source…</option>${this._draft.filter(m=>m.enabled && m.id!==selected.id).map(m=>`<option value="${m.id}">${esc(m.name)}</option>`).join("")}</select></label></div><div class="actions" aria-label="Nudge display"><button data-move="-100,0" aria-label="Move left" ${disabled}>←</button><button data-move="0,-100" aria-label="Move up" ${disabled}>↑</button><button data-move="0,100" aria-label="Move down" ${disabled}>↓</button><button data-move="100,0" aria-label="Move right" ${disabled}>→</button></div>`:""}</div>`:""}
-      <div class="footer"><div class="message" role="status" aria-live="polite">${esc(this._message||this.applyReason())}</div>
+      <div class="footer"><div class="message" role="status" aria-live="polite">${esc(this.statusMessage)}</div>
       <div class="actions"><button class="primary" data-action="apply" title="${esc(this.applyReason())}" ${!this.writable||!this._dirty||this._conflict?"disabled":""}>${this._pending?"Applying…":"Apply layout"}</button><span class="note">${this._dirty?"Unsaved arrangement":"Current Windows arrangement"}</span></div></div>
     </div></ha-card>`;
     this.shadowRoot.querySelectorAll('[data-action]').forEach(el=>el.onclick=()=>this.action(el.dataset.action));
@@ -265,7 +313,15 @@ class WhatDisplayLayoutCard extends HTMLElement {
     this.shadowRoot.querySelectorAll('[data-place]').forEach(el=>el.onclick=()=>this.edit(()=>this.place(el.dataset.place)));
     this.shadowRoot.querySelectorAll('[data-move]').forEach(el=>el.onclick=()=>{const [x,y]=el.dataset.move.split(',').map(Number);this.edit(()=>this.move(this._selected,x,y));});
     this.shadowRoot.querySelectorAll('.screen,[data-inactive]').forEach(el=>el.onpointerdown=e=>this.pointerDown(e,el));
-    this.shadowRoot.querySelectorAll('.screen').forEach(el=>el.onkeydown=e=>{const step=e.shiftKey?100:10,delta={ArrowLeft:[-step,0],ArrowRight:[step,0],ArrowUp:[0,-step],ArrowDown:[0,step]}[e.key];this._selected=el.dataset.id;if(delta){e.preventDefault();this.edit(()=>this.move(this._selected,...delta));}else if(e.key.toLowerCase()==='r'){e.preventDefault();this.edit(()=>rotateGroup(this._draft,this._selected,1));}});
+    this.shadowRoot.querySelectorAll('.screen').forEach(el=>el.onkeydown=e=>{
+      const step=e.shiftKey?100:10,delta={ArrowLeft:[-step,0],ArrowRight:[step,0],ArrowUp:[0,-step],ArrowDown:[0,step]}[e.key];
+      if(!this.editable||(!delta&&e.key.toLowerCase()!=='r'))return;
+      e.preventDefault();
+      const id=this._selected=el.dataset.id;
+      this.edit(()=>delta?this.move(id,...delta):rotateGroup(this._draft,id,1));
+      // edit() replaces every display in the shadow tree.
+      this.shadowRoot.querySelector(`.screen[data-id="${CSS.escape(id)}"]`)?.focus({preventScroll:true});
+    });
     this.shadowRoot.querySelectorAll('[data-rotate]').forEach(el=>el.onclick=e=>{e.stopPropagation();this._selected=el.dataset.rotate;this.edit(()=>rotateGroup(this._draft,this._selected,1));});
   }
   move(id,x,y){for(const m of this.group(id)){m.x+=x;m.y+=y;}}
@@ -274,7 +330,7 @@ class WhatDisplayLayoutCard extends HTMLElement {
   pointerDown(event,element){
     if(event.button!==0)return;const id=element.dataset.id||element.dataset.inactive;this._selected=id;
     if(!this.editable){this.render();return;}
-    const before=copy(this._draft),m=this._draft.find(n=>n.id===id),board=this.shadowRoot.querySelector('.board'),bounds=board.getBoundingClientRect(),v=this._view;
+    const before=copy(this._draft),primary=this._primary,m=this._draft.find(n=>n.id===id),board=this.shadowRoot.querySelector('.board'),bounds=board.getBoundingClientRect(),v=this._view;
     this._drag={before,id,x:event.clientX,y:event.clientY,moved:false,wasInactive:!m.enabled,rotate:!!event.target.closest('[data-rotate]'),baseRotation:m.rotation,angle:Math.atan2(event.clientY-(bounds.top+v.y+(m.y+m.height/2)*v.scale),event.clientX-(bounds.left+v.x+(m.x+m.width/2)*v.scale)),bounds,v};
     element.setPointerCapture(event.pointerId);
     element.onpointermove=e=>{
@@ -286,7 +342,15 @@ class WhatDisplayLayoutCard extends HTMLElement {
         const offsetX=position.x-target.x,offsetY=position.y-target.y;this.move(id,offsetX,offsetY);}
       const tile=this.shadowRoot.querySelector(`.screen[data-id="${id}"]`);if(tile){const current=this._draft.find(n=>n.id===id);Object.assign(tile.style,{left:(v.x+current.x*v.scale)+'px',top:(v.y+current.y*v.scale)+'px',width:current.width*v.scale+'px',height:current.height*v.scale+'px'});}else if(d.wasInactive){let ghost=this.shadowRoot.querySelector('.ghost');if(!ghost){ghost=document.createElement('div');ghost.className='screen ghost';ghost.textContent=String(this._draft.indexOf(target)+1);board.append(ghost);}Object.assign(ghost.style,{left:(v.x+target.x*v.scale)+'px',top:(v.y+target.y*v.scale)+'px',width:target.width*v.scale+'px',height:target.height*v.scale+'px'});}
     };
-    const finish=(e,cancel)=>{const d=this._drag;if(!d)return;const inside=e.clientX>=bounds.left && e.clientX<=bounds.right && e.clientY>=bounds.top && e.clientY<=bounds.bottom;if(cancel || (d.wasInactive && !inside))this._draft=d.before;else if(d.moved){this._dirty=true;}else if(d.rotate){rotateGroup(this._draft,id,1);this._dirty=true;}this._drag=null;this._conflict=this._conflict || !sameArrangement(this._state?.attributes.monitors||[],this._baseMonitors);element.onpointermove=null;this.render();};
+    const finish=(e,cancel)=>{
+      const d=this._drag;if(!d)return;
+      const inside=e.clientX>=bounds.left && e.clientX<=bounds.right && e.clientY>=bounds.top && e.clientY<=bounds.bottom;
+      if(cancel || (d.wasInactive && !inside)){this._draft=d.before;this._primary=primary;}
+      else if(!d.moved && d.rotate)rotateGroup(this._draft,id,1);
+      this.updateDirty();this._drag=null;
+      this._conflict=this._conflict || !sameArrangement(this._state?.attributes.monitors||[],this._baseMonitors);
+      element.onpointermove=null;this.render();
+    };
     element.onpointerup=e=>finish(e,false);element.onpointercancel=e=>finish(e,true);
   }
 }

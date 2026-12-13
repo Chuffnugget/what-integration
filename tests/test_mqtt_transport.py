@@ -14,6 +14,42 @@ from what_under_test.mqtt_transport import encode, decode
 from what_under_test.protocol import ProtocolError
 
 
+@pytest.mark.parametrize("outcome", ["success", "error", "cancel"])
+def test_session_close_releases_callbacks_before_final_publish(outcome):
+    from what_under_test.mqtt_transport import MqttSocket
+
+    async def run():
+        sock = MqttSocket(None, "pc", "token", "e")
+        started = asyncio.Event()
+        removed = []
+        ping = sock.ping_task = asyncio.create_task(asyncio.Event().wait())
+        sock.unsubscribe = lambda: removed.append(1)
+
+        async def publish(message, closing):
+            assert closing and message["type"] == "transport_close"
+            started.set()
+            if outcome == "cancel":
+                await asyncio.Event().wait()
+            if outcome == "error":
+                raise OSError
+
+        sock._publish = publish
+        job = asyncio.create_task(sock.close())
+        await asyncio.wait_for(started.wait(), 1)
+        if outcome == "cancel":
+            job.cancel()
+            job.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await job
+        else:
+            await job
+        assert ping.done() and removed == [1]
+        assert sock.unsubscribe is None and sock.ping_task is None
+        await sock.close()
+        assert removed == [1]
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("direction", ["pc", "ha"])
 def test_signed_message_round_trip(direction):
     message = {"type": "snapshot", "value": 44.9, "label": "温度"}
@@ -196,6 +232,70 @@ def test_live_mqtt_handover_scopes_and_commands(modules, monkeypatch, tmp_path, 
                 await c.async_connect()
                 c.start()
                 assert "mqtt_local" in c.readings and "mqtt_cloud" not in c.readings, (c.hello, c.data)
+                assert c.hello["metadata_delta_v1"]
+                assert c.hello["flux_delta_v1"]
+
+                def check_flux():
+                    # The PC fixture receives the same localhost POST that f.lux sends.
+                    for identifier, value, unit in (
+                        ("flux_colour_temperature", 4800, "K"),
+                        ("flux_relative_brightness", 50, "%"),
+                        ("flux_unit_fade", 0.375, ""),
+                        ("flux_hue_colour_temperature", 3050, "K"),
+                    ):
+                        row = c.readings[identifier]
+                        assert row["source"] == "flux" and row["available"]
+                        assert row["kind"] == "number" and row["state_class"] == "measurement"
+                        assert row["value"] == value and row["unit"] == unit
+
+                check_flux()
+
+                async def check_flux_control(allowed):
+                    flux = c.data.get("flux", {})
+                    assert (
+                        flux.get("control_enabled") is True
+                        and flux.get("available") is True
+                        and flux.get("extended_enabled") is True
+                        and "warmer" in flux["actions"]
+                    ) == allowed, flux
+                    if allowed:
+                        assert (await c.client.command("flux", {"operation": "warmer"}))["ok"]
+                    else:
+                        with pytest.raises(ConnectionError):
+                            await c.client.command("flux", {"operation": "warmer"})
+
+                await check_flux_control(False)
+                gain = "voicemeeter_strip_0_gain"
+                muted = "voicemeeter_strip_0_mute"
+                mute = {"channel": "strip_0", "parameter": "mute", "value": True}
+                async def set_mixer_and_check(gain_db, is_muted):
+                    values = {"gain": gain_db, "mute": is_muted, "solo": is_muted}
+                    for parameter, value in values.items():
+                        reply = await c.client.command("voicemeeter", {"channel": "strip_0",
+                                                       "parameter": parameter, "value": value})
+                        assert reply["ok"]
+                    def observed():
+                        channels = c.data["voicemeeter"].get("channels", ())
+                        solo = next((control.get("value") for ch in channels if ch["id"] == "strip_0"
+                                     for control in ch.get("controls", ()) if control["id"] == "solo"), None)
+                        return (c.readings[gain]["value"] == gain_db
+                                and c.readings[muted]["value"] is is_muted and solo is is_muted)
+                    await until(observed)
+                    channel = next(ch for ch in c.data["voicemeeter"]["channels"] if ch["id"] == "strip_0")
+                    assert channel["gain"] == gain_db and channel["muted"] is is_muted
+                    assert "level" not in channel
+                    with pytest.raises(ConnectionError, match="only available on the PC"):
+                        await c.client.command("voicemeeter", {"op": "get", "name": "Strip[0].Label", "kind": "text"})
+
+                assert c.readings[gain]["source"] == "voicemeeter" and c.readings[gain]["value"] == -8.5
+                assert "channels" not in c.data["voicemeeter"] and not c.data["voicemeeter"]["control_enabled"]
+                with pytest.raises(ConnectionError, match="Voicemeeter.*permission"):
+                    await c.client.command("voicemeeter", mute)
+                stem.with_suffix('.command').write_text('control-local-mixer')
+                await until(lambda: c.data["voicemeeter"]["control_enabled"])
+                await until(lambda: c.data.get("flux", {}).get("control_enabled"))
+                await check_flux_control(True)
+                await set_mixer_and_check(-14.5, True)
                 identity = c.hello['device_id']
                 direct = c.client
                 stem.with_suffix('.command').write_text('mqtt')
@@ -203,6 +303,24 @@ def test_live_mqtt_handover_scopes_and_commands(modules, monkeypatch, tmp_path, 
                 assert c.hello['device_id'] == identity and direct.ws is None
                 assert 'mqtt_cloud' in c.readings and 'mqtt_local' not in c.readings
                 assert c.readings['mqtt_full']['value'] == 44.9
+                check_flux()
+                assert gain not in c.readings and not c.data["voicemeeter"]["connected"]
+                await check_flux_control(False)
+                with pytest.raises(ConnectionError, match="Voicemeeter cloud control is disabled"):
+                    await c.client.command("voicemeeter", mute)
+                stem.with_suffix('.command').write_text('share-mixer')
+                await until(lambda: gain in c.readings)
+                assert c.readings[gain]["unit"] == "dB" and c.readings[gain]["value"] == -14.5
+                assert c.readings[muted]["value"] is True
+                assert c.data["voicemeeter"]["edition"] == "Banana" and "channels" not in c.data["voicemeeter"]
+                await check_flux_control(False)
+                with pytest.raises(ConnectionError, match="Voicemeeter.*permission"):
+                    await c.client.command("voicemeeter", mute)
+                stem.with_suffix('.command').write_text('control-cloud-mixer')
+                await until(lambda: c.data["voicemeeter"]["control_enabled"])
+                await until(lambda: c.data.get("flux", {}).get("control_enabled"))
+                await check_flux_control(True)
+                await set_mixer_and_check(-9.25, False)
                 with pytest.raises(ConnectionError):
                     await c.client.command('unsupported', {})
                 stem.with_suffix('.command').write_text('revoke')
@@ -216,9 +334,12 @@ def test_live_mqtt_handover_scopes_and_commands(modules, monkeypatch, tmp_path, 
                 entry.data['fingerprint'] = info['fingerprint']
                 await until(lambda: c.transport == 'local')
                 assert mqtt_client.ws is None
+                assert c.readings[gain]["value"] == -9.25 and c.readings[muted]["value"] is False
                 assert c.hello['device_id'] == identity
                 assert 'mqtt_local' in c.readings and 'mqtt_cloud' not in c.readings
+                check_flux()
                 assert c.configuration_is_applied()
+                await check_flux_control(True)
                 await c.async_stop()
                 c = None
         finally:
@@ -293,6 +414,11 @@ def test_mqtt_socket_rejects_retained_and_old_frames(monkeypatch, retained, sequ
             assert socket.closed  # Overflow must discard the whole incomplete baseline.
             assert (await socket.receive()).type == aiohttp.WSMsgType.CLOSED
         await socket.close()
+        assert decode('secret', 'ha', sent[-1][0])[1] == {'type': 'transport_close'}
+        await socket.close()
+        assert len(sent) == 2  # A local gap or queue overflow still notifies Windows exactly once.
+        with pytest.raises(ConnectionError):
+            await socket.send_json({'type': 'ping'})
         assert unsubscribed and socket.ping_task is None
     asyncio.run(run())
 
@@ -443,25 +569,34 @@ def test_authenticated_mqtt_avoids_json_round_trip_but_validates_protocol(module
         monkeypatch.setitem(sys.modules, "homeassistant.components.mqtt", mqtt)
         socket = MqttSocket(None, "pc-1", "secret", "epoch")
         client = WhatClient(None, "localhost", 1234, "secret", "ab" * 32, "pc-1")
-        client.ws = socket
         await socket.start()
         try:
-            body = test_protocol.SNAPSHOT | {"sensors": []}
-            packet = encode("secret", "pc", "epoch", socket.session, 1, body)
-            callbacks[0](types.SimpleNamespace(payload=packet, retain=False))
+            def deliver(seq, frame):
+                callbacks[0](types.SimpleNamespace(payload=encode("secret", "pc", "epoch", socket.session, seq, frame), retain=False))
+            deliver(1, {"type": "hello", "protocol": 2, "name": "Fixture", "app_version": "1.0",
+                        "device_id": "pc-1", "delta_v1": True, "metadata_delta_v1": True, "flux_delta_v1": True})
+            body = test_protocol.SNAPSHOT | {"sensors": [], "sequence": 1}
+            mixer = {"enabled": True, "connected": True, "control_enabled": True, "cloud": False}
+            controls = {"extended_enabled": True, "control_enabled": True, "available": True, "actions": ["warmer"]}
+            deliver(2, body | {"selected_sensor_ids": ["one"], "voicemeeter": mixer, "flux": controls})
             assert isinstance(socket.queue._queue[0], DecodedMessage)
-            # The socket hands the already-decoded dictionary directly to the
-            # client. No redundant JSON serialization or parsing is involved.
-            assert (await client.receive_snapshot())["sensors"] == []
-            invalid = body | {"publish_seconds": 0}
-            packet = encode("secret", "pc", "epoch", socket.session, 2, invalid)
+            _, first = await client.attach(socket)
+            heartbeat = body | {"type": "delta", "sequence": 2, "base_sequence": 1, "removed": []}
+            deliver(3, heartbeat)
+            unchanged = await client.receive_snapshot()
+            assert unchanged["sensors"] == []
+            assert unchanged["selected_sensor_ids"] is first["selected_sensor_ids"]
+            assert unchanged["voicemeeter"] is first["voicemeeter"]
+            assert unchanged["flux"] is first["flux"]
+            invalid = heartbeat | {"publish_seconds": 0, "sequence": 3, "base_sequence": 2}
+            packet = encode("secret", "pc", "epoch", socket.session, 4, invalid)
             callbacks[0](types.SimpleNamespace(payload=packet, retain=False))
             with pytest.raises(ProtocolError):
                 await client.receive_snapshot()
             # Authentication and replay protection still run before queueing.
             callbacks[0](types.SimpleNamespace(payload=packet, retain=False))
             callbacks[0](types.SimpleNamespace(
-                payload=encode("wrong", "pc", "epoch", socket.session, 3, body),
+                payload=encode("wrong", "pc", "epoch", socket.session, 5, body),
                 retain=False,
             ))
             assert socket.queue.empty()
@@ -554,4 +689,53 @@ def test_discovery_clock_drift_requires_live_confirmation(modules, monkeypatch, 
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("probe_capable,reply,direct,host,expect_dial", [
+    (True, False, True, "paired.host", True), (False, False, True, "paired.host", False),
+    (True, None, True, "paired.host", False), (True, False, False, "paired.host", False),
+    (True, False, None, "paired.host", True), (True, False, None, "localhost", False),
+])
+def test_cold_direct_handover(modules, monkeypatch, probe_capable, reply, direct, host, expect_dial):
+    import sys
+    from unittest.mock import AsyncMock
+    import what_under_test.mqtt_transport as transport
+
+    async def run():
+        listeners = []
+        async def subscribe(hass, topic, cb, **kwargs):
+            listeners.append(cb)
+            return lambda: None
+        mqtt = types.ModuleType("homeassistant.components.mqtt")
+        mqtt.async_subscribe = subscribe
+        mqtt.async_on_subscribe_done = lambda *args: None
+        mqtt.async_wait_for_mqtt_client = AsyncMock(return_value=True)
+        monkeypatch.setitem(sys.modules, mqtt.__name__, mqtt)
+        probe = AsyncMock(return_value=reply, side_effect=TimeoutError if reply is None else None)
+        monkeypatch.setattr(transport, "probe_preference", probe)
+        c = types.SimpleNamespace(hass=None, client=types.SimpleNamespace(token="secret", ws=None),
+            entry=types.SimpleNamespace(unique_id="pc", data={"host": host},
+                                        options={} if direct is None else {"direct_enabled": direct}),
+            _stopping=False, _stream_ended=False, _reauth_required=False, _mqtt_preferred=True,
+            _remote_queue=asyncio.Queue(1))
+        candidate = types.SimpleNamespace(connect=AsyncMock(return_value=({}, {})), close=AsyncMock())
+        c._new_client = lambda: candidate
+        waiter = asyncio.create_task(modules[1].WhatCoordinator._connect_or_offer(c))
+        watcher = asyncio.create_task(transport.watch_mqtt(c))
+        try:
+            await asyncio.sleep(0)
+            listeners[0](types.SimpleNamespace(retain=False, payload=encode("secret", "pc", "epoch", "", 0,
+                {"time": time.time(), "preferred": False, "discovery_probe_v1": probe_capable})))
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert candidate.connect.await_count == int(expect_dial)
+            assert waiter.done() == expect_dial
+            if expect_dial:
+                assert waiter.result() == (candidate, {}, {}, None)
+            assert c._mqtt_preferred  # activation commits the replacement
+        finally:
+            watcher.cancel()
+            waiter.cancel()
+            await asyncio.gather(watcher, waiter, return_exceptions=True)
     asyncio.run(run())

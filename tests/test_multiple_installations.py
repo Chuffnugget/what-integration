@@ -115,7 +115,7 @@ def test_multiple_installations_share_and_isolate_brokers(modules, monkeypatch, 
                 async def start(self):
                     await self.stream.send_json({"type": "desktop_ready", "widget_templates": True})
 
-                def submit(self, request):
+                async def submit(self, request):
                     self.tasks.append(asyncio.create_task(self.respond(request)))
 
                 async def close(self):

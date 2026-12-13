@@ -80,6 +80,20 @@ def test_notification_service(service):
         with pytest.raises(service.HomeAssistantError):
             await handlers["send_notification"](call)
         assert client.command.await_count == 2 # No retry.
+        # Individually valid multilingual fields can exceed the total wire budget.
+        from what_under_test.api import WhatClient
+        c.client = WhatClient(None, "localhost", 48765, "token", "00" * 32)
+        c.client.ws = types.SimpleNamespace(closed=False, send_str=AsyncMock())
+        c.client.commands = True
+        c.data["notifications"] = {"version": 1}
+        call.data = service.SCHEMA({
+            "device_id": "pc", "message": "通知",
+            "actions": [{"id": str(i), "title": "開く", "url": "https://example.org/" + "界" * 3000}
+                        for i in range(4)],
+        })
+        with pytest.raises(service.HomeAssistantError, match="32,768-byte limit"):
+            await handlers["send_notification"](call)
+        c.client.ws.send_str.assert_not_awaited()
     asyncio.run(run())
 
 
@@ -131,6 +145,17 @@ def test_pc_services_authorize_user_before_dispatch(service, monkeypatch, action
                 await handlers[action](call)
             client.command.assert_not_awaited()
         else:
+            if action == "speak":
+                # Older PCs announced global enablement even for a readings-only home.
+                player = types.SimpleNamespace(coordinator=coordinator)
+                assert speech.AnnouncementPlayer.available.fget(player)
+                coordinator.data["controls"]["announcements_enabled"] = False
+                assert not speech.AnnouncementPlayer.available.fget(player)
+                with pytest.raises(service.HomeAssistantError):
+                    await handlers[action](call)
+                client.command.assert_not_awaited()
+                coordinator.data["controls"]["announcements_enabled"] = True
+                assert speech.AnnouncementPlayer.available.fget(player)
             await handlers[action](call)
             assert client.command.await_count == 1
             # Even administrators and internal automations still need PC-side opt-in.

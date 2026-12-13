@@ -8,10 +8,10 @@ from homeassistant.loader import async_get_integration
 from .connection_info import connection_info
 from .const import DOMAIN, PROTOCOL_VERSION
 
-MODULES = ("windows", "hwinfo", "coretemp", "nvidia", "beacn", "icue",
-           "icue_automation", "wallpaper", "custom", "dynamic_lighting", "displays")
+MODULES = ("windows", "hwinfo", "coretemp", "nvidia", "beacn", "voicemeeter", "icue",
+           "icue_automation", "wallpaper", "flux", "custom", "dynamic_lighting", "displays")
 FLAGS = ("enabled", "connected", "ready", "healthy", "running", "installed", "available",
-         "control_enabled", "cloud", "busy", "reconnect_pending")
+         "extended_enabled", "control_enabled", "cloud", "busy", "reconnect_pending")
 VERSION_FIELDS = ("app_version", "sdk_version", "driver_version", "installed_version")
 
 
@@ -72,8 +72,8 @@ async def async_get_config_entry_diagnostics(hass, entry):
     last_seen = getattr(coordinator, "last_snapshot_received", None)
     report.update({
         "connected": coordinator.last_update_success,
-        "snapshot_available": bool(data),
-        "snapshot_age_seconds": max(0, round(time.monotonic() - last_seen, 1)) if last_seen else None,
+        "snapshot_available": last_seen is not None,
+        "snapshot_age_seconds": max(0, round(time.monotonic() - last_seen, 1)) if last_seen is not None else None,
         "source_sample_age": data.get("sample_age"),
         "publish_seconds": data.get("publish_seconds"),
         "self_reported_edition": data.get("license"),

@@ -63,6 +63,7 @@ class WhatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def __init__(self):
         self._defaults = {}
         self._discovered_id = None
+        self._discovered_endpoint = None
         self._pairing_source = "user"
         self._desktop_access = "control"
 
@@ -77,6 +78,7 @@ class WhatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 or discovery_info.properties.get("tls") != "1"):
             return self.async_abort(reason="incompatible_discovery")
         self._discovered_id = device_id
+        self._discovered_endpoint = (discovery_info.host, discovery_info.port)
         entry = await self.async_set_unique_id(device_id)
         if entry:
             await self._update_discovered_address(entry, discovery_info)
@@ -96,7 +98,10 @@ class WhatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Trust a new address only after the existing pin, token and ID verify it."""
         before = dict(entry.data)
         address = {CONF_HOST: discovery_info.host, CONF_PORT: discovery_info.port}
-        if entry.options.get("direct_enabled", True) is False or entry.source == config_entries.SOURCE_IGNORE or all(before.get(k) == v for k, v in address.items()):
+        if (not entry.options.get("direct_enabled", True)
+                or entry.options.get("direct_address_source") == "manual"
+                or entry.source == config_entries.SOURCE_IGNORE
+                or all(before.get(k) == v for k, v in address.items())):
             return
         client = None
         try:
@@ -109,7 +114,8 @@ class WhatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if client:
                 await client.close()
         # Pairing may have changed while the network verification was in progress.
-        if dict(entry.data) != before:
+        if (dict(entry.data) != before or not entry.options.get("direct_enabled", True)
+                or entry.options.get("direct_address_source") == "manual"):
             return
         self.hass.config_entries.async_update_entry(entry, data=before | address)
         clear_repairs(self.hass, entry, "local")
@@ -238,6 +244,10 @@ class WhatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     "mqtt_enabled": step == "mqtt",
                     "preferred_transport": "mqtt" if step == "mqtt" else "local",
                 }
+                if step == "mqtt" or (host, data[CONF_PORT]) == self._discovered_endpoint:
+                    options["direct_address_source"] = "learned"
+                else:
+                    options["direct_address_source"] = "manual" if host else "disabled"
                 await self.async_set_unique_id(device_id)
                 if self._pairing_source == "reconfigure":
                     self._abort_if_unique_id_mismatch()

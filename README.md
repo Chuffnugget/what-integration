@@ -33,7 +33,8 @@
 WHAT (Windows Home Assistant Toolkit) connects Windows PCs to Home Assistant for
 monitoring and control. It supports Windows APIs for audio, media, displays,
 notifications and Dynamic Lighting; HWiNFO and Core Temp shared memory; NVIDIA
-NVML; BEACN; Corsair iCUE RGB and Automation; and Wallpaper Engine. Custom sensors,
+NVML, BEACN, VB-Audio Voicemeeter, the f.lux LAN API, Corsair iCUE RGB and
+Automation, and Wallpaper Engine. Custom sensors,
 saved commands and an embedded Home Assistant dashboard are included. Connect
 one or more Home Assistant installations through WHAT API or MQTT, and choose
 which readings and controls each can access.
@@ -114,8 +115,25 @@ PC access. See [remote API setup](documentation/REMOTE.md) and
 ## Sensors and controls
 
 WHAT supports Windows readings and controls, HWiNFO, Core Temp, NVIDIA NVML,
-BEACN, iCUE RGB, iCUE Automation and Wallpaper Engine. Availability depends on
+BEACN, Voicemeeter, f.lux, iCUE RGB, iCUE Automation and Wallpaper Engine. Availability depends on
 hardware, source applications and the permissions enabled in WHAT.
+
+The **f.lux** device reports colour temperature and relative brightness, plus
+Hue colour temperature and unit fade when f.lux supplies them. You can use these
+readings to make your desk lights follow your PC’s evening lighting schedule.
+Extended Controls adds action buttons and saved schedule targets on compatible
+Windows installations. [Set up f.lux](documentation/ENTITIES.md#flux)
+
+For Voicemeeter, enable the module in WHAT and select the readings to share in
+**Sensors**. To control the mixer from Home Assistant, enable **Allow Home
+Assistant Control** on the PC. Its **Voicemeeter** device shows gain and mute
+for each input strip and output bus, plus the routing, solo, EQ and other
+controls available on that mixer edition. Output buses have a mode selector.
+Gain, mute, solo, bus mode and three-band EQ are enabled by default. On the
+Voicemeeter device page, open the disabled entities list to enable individual
+bus routes and advanced controls. Permissions apply separately to each
+installation over WHAT API and MQTT. Controls become unavailable when the
+mixer goes offline or you revoke access. [Voicemeeter entity reference](documentation/ENTITIES.md#vb-audio-voicemeeter)
 
 Controls include media and volume, power plans, display layouts, notifications,
 lighting and optional keyboard, mouse or shell actions. Individual LED entities
@@ -232,6 +250,27 @@ After removing every WHAT entry, remove the integration through HACS, or delete
 Windows app settings are separate and are kept. To keep a PC paired and remove
 only unshared entities, use the cleanup controls instead.
 
+## Keep live readings without recording history
+
+For frequently changing readings such as individual CPU cores, an administrator
+can open **Developer tools → Actions → WHAT → Generate Recorder exclusions**
+(`what.recorder_exclusions`). Choose WHAT sensors or binary sensors from one
+or more PCs and run the action. The response shows YAML using the current
+entity IDs, including any you renamed. Running the action changes nothing.
+
+To use the preview, back up your configuration and copy the response into
+`configuration.yaml`. If you already have a `recorder:` section, merge the
+selected IDs into its `exclude.entities` list. Keep existing filters and avoid
+duplicate YAML keys. Check the configuration before restarting Home Assistant.
+
+Excluded sensors still update in dashboards and automations. Future history
+and graphs that depend on Recorder will have gaps. Existing history follows
+the usual retention policy. Remove an ID from the list to resume recording,
+or update it after renaming an entity. To reduce live update traffic as well,
+choose **Balanced** or **Efficient** under **Settings → Home Assistant
+Installations → Sensor Updates** in WHAT on the PC. Check **Diagnostics →
+Sensor Publishing** after a minute to compare outgoing changes by sensor.
+
 ## Entity cleanup
 
 Open the parent PC device, for example **WHAT · DESKTOP-PC**, and press
@@ -311,7 +350,7 @@ The parent PC device, such as **WHAT · DESKTOP-PC**, includes:
 
 - **Connection - Name**: one status diagnostic for every installation configured in WHAT, including other Home Assistant servers. Attributes show its transport, sharing scope, connection start and last reply. Addresses and credentials are not shared. These reported states become unavailable if this Home Assistant loses contact with WHAT. Renaming preserves entity IDs; deleting an installation leaves its diagnostic unavailable and keeps its history.
 - **Diagnostic Logging**: changes WHAT's activity logging. Memory dumps remain a separate local setting.
-- **Publishing Interval**: the normal sensor publishing interval in milliseconds, from 100 to 60000. It cannot be shorter than the high-priority interval. This does not change collection rates or the connection heartbeat.
+- **Publishing Interval** sets the normal interval in milliseconds, from 100 to 60000. Changing it from HA selects **Custom** and keeps the Fast interval and individual sensor overrides. Normal cannot be shorter than Fast. Collection and the connection heartbeat stay the same.
 - **WHAT Update**: installed version, latest checked release, update channel, last check time and a GitHub release link. It follows the app's update checks. Install updates from WHAT on the PC.
 - **App Uptime** and **Last Seen**: WHAT's running time and the time HA last received data. Last Seen remains visible after disconnection.
 - **WHAT CPU Usage** and **WHAT Memory Usage**: sampled every five seconds for WHAT.exe. CPU uses a 0-100% scale across all logical processors; memory is the working set in MiB. Helper processes are excluded.

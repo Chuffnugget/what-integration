@@ -2,7 +2,8 @@
 from .connection_info import APP_SENSORS, CONNECTION_SENSORS
 
 MODULES = {"windows": "Windows", "hwinfo": "HWiNFO", "nvidia": "NVIDIA",
-           "coretemp": "Core Temp", "beacn": "BEACN", "wallpaper": "Wallpaper Engine", "icue": "iCUE", "custom": "Custom"}
+           "coretemp": "Core Temp", "beacn": "BEACN", "voicemeeter": "Voicemeeter",
+           "wallpaper": "Wallpaper Engine", "icue": "iCUE", "flux": "f.lux", "custom": "Custom"}
 DIAGNOSTICS = {"entity_cleanup", "connection", "source_status", "source_problem", "license", "windows_problem",
                "beacn_status", "wallpaper_engine_status", "wallpaper_engine_current", "windows_displays_arrangement"}
 
@@ -18,7 +19,7 @@ def module_for(identifier, readings):
     if identifier in {"source_status", "source_problem", "license"}:
         return "hwinfo"
     for prefix, module in (("wallpaper_", "wallpaper"), ("beacn_", "beacn"), ("icue_", "icue"),
-                           ("custom_", "custom"),
+                           ("custom_", "custom"), ("voicemeeter_", "voicemeeter"), ("flux_", "flux"),
                            ("win_", "windows"), ("windows_", "windows"), ("command_", "windows")):
         if identifier.startswith(prefix):
             return module

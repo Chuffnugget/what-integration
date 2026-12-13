@@ -145,6 +145,16 @@
     }
   },
   "services": {
+    "recorder_exclusions": {
+      "name": "Generate Recorder exclusions",
+      "description": "Preview YAML to stop recording history for selected sensors while keeping live readings. Requires administrator access. No settings change when you run this action.",
+      "fields": {
+        "sensors": {
+          "name": "WHAT sensors",
+          "description": "Choose sensors from one or more PCs. The preview uses their current entity IDs."
+        }
+      }
+    },
     "run_command": {
       "name": "Run Windows command",
       "description": "Execute a command on one paired PC. Requires remote shell permission and Home Assistant administrator access for user calls. Commands and output may appear in automation traces.",
@@ -418,6 +428,27 @@
       }
     },
     "button": {
+      "flux_brighter": {
+        "name": "Increase brightness"
+      },
+      "flux_dimmer": {
+        "name": "Decrease brightness"
+      },
+      "flux_warmer": {
+        "name": "Make active schedule warmer"
+      },
+      "flux_cooler": {
+        "name": "Make active schedule cooler"
+      },
+      "flux_toggle_disable": {
+        "name": "Toggle one-hour pause"
+      },
+      "flux_toggle_darkroom": {
+        "name": "Toggle Darkroom"
+      },
+      "flux_toggle_grayscale": {
+        "name": "Toggle grayscale"
+      },
       "app_restart": {
         "name": "Restart WHAT"
       },
@@ -529,6 +560,9 @@
     }
   },
   "exceptions": {
+    "invalid_recorder_sensor": {
+      "message": "Choose a registered WHAT sensor or binary sensor in place of {sensor}."
+    },
     "enable_speech_and_audio_from_home_assistant_in_what": {
       "message": "Enable Speech and Audio from Home Assistant in WHAT's Windows module"
     },
@@ -561,6 +595,9 @@
     },
     "enable_this_remote_control_on_the_pc_s_modules": {
       "message": "Enable this remote control on the PC's Modules page first"
+    },
+    "flux_control_unavailable": {
+      "message": "This f.lux action is unavailable. Check f.lux and its Home Assistant control permission in WHAT."
     },
     "allow_home_assistant_to_manage_what_in_the_pc": {
       "message": "Allow Home Assistant to Manage WHAT in the PC app's Pairing and Security settings"

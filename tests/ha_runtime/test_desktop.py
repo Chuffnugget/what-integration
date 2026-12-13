@@ -34,6 +34,20 @@ async def request(bridge, op, **params):
     return next(frame for frame in reversed(bridge.ws.frames) if frame.get("id") == identifier)
 
 
+async def test_detail_timeout_is_reported_to_the_widget(flow_hass, paired_entry):
+    entity_id = "sensor.desk"
+    flow_hass.states.async_set(entity_id, "21")
+    flow_hass.config_entries.async_update_entry(paired_entry, options={VIEW: [entity_id]})
+    bridge = DesktopBridge(flow_hass, paired_entry, Socket())
+    try:
+        with patch("custom_components.what.desktop_bridge.detail", side_effect=TimeoutError):
+            result = await request(bridge, "detail", binding={"entity_id": entity_id}, kind="history")
+        assert result["ok"] is False
+        assert result["code"] == "timeout"
+    finally:
+        await bridge.close()
+
+
 async def test_widget_template_preview_updates_and_action_grants(flow_hass, paired_entry):
     hass = flow_hass
     hass.states.async_set("sensor.level", "unknown")
@@ -76,6 +90,19 @@ async def test_widget_template_preview_updates_and_action_grants(flow_hass, pair
         await bridge.close()
 
 
+async def test_action_expression_budget_is_separate_from_literal_fields():
+    fields = [{"name": f"field_{i}", "type": "text"} for i in range(24)]
+    expressions = {f["name"]: "{{ 1 }}" for f in fields[:16]}
+    literals = {f["name"]: "ok" for f in fields[16:]}
+    with patch.object(desktop_templates, "render", return_value="1"):
+        assert len(desktop_templates.action_values(None, fields, literals, expressions)) == 24
+        expressions["field_16"] = literals.pop("field_16")
+        with pytest.raises(desktop_templates.DesktopError, match="at most 16 action templates"):
+            desktop_templates.action_values(None, fields, literals, expressions)
+        with pytest.raises(desktop_templates.DesktopError, match="Invalid action templates"):
+            desktop_templates.action_values(None, fields, literals, [])
+
+
 async def test_widget_template_signed_filter_literals(flow_hass, paired_entry):
     catalog = DesktopBridge(flow_hass, paired_entry, Socket()).catalog
     for expression, expected in (("175 | round(-1)", "180.0"), ("175 | round(+1)", "175.0"),
@@ -85,6 +112,47 @@ async def test_widget_template_signed_filter_literals(flow_hass, paired_entry):
                        "1 | int(-'bad')", "1 | round(-1.5)", "'x' | default(-1)"):
         with pytest.raises(desktop_templates.DesktopError):
             desktop_templates.dependencies("{{ " + expression + " }}")
+
+
+async def test_renamed_entity_resumes_on_reenable_without_watching_its_old_name(flow_hass, paired_entry):
+    hass = flow_hass
+    registry = er.async_get(hass)
+    item = registry.async_get_or_create("sensor", "example", "desk", suggested_object_id="desk")
+    old = item.entity_id
+    hass.states.async_set(old, "42")
+    hass.config_entries.async_update_entry(paired_entry, options={VIEW: [item.id], VIEW_ALL: False})
+    await hass.async_block_till_done()
+    bridge = DesktopBridge(hass, paired_entry, Socket())
+
+    async def wait_for_row(predicate):
+        async with asyncio.timeout(3):
+            while not predicate(bridge.ws.frames[-1]["rows"][0]):
+                await asyncio.sleep(.01)
+        assert bridge.ws.frames[-1]["id"] == initial["id"]
+
+    try:
+        initial = await request(bridge, "subscribe", bindings=[{"registry_id": item.id, "entity_id": old}])
+        assert initial["rows"][0]["state"] == "42"
+        new = "sensor.office"
+        registry.async_update_entity(old, new_entity_id=new)
+        hass.states.async_set(new, "43")
+        await wait_for_row(lambda row: row.get("state") == "43")
+        assert set(bridge.watched_bindings) == {new}
+        registry.async_update_entity(new, disabled_by=er.RegistryEntryDisabler.USER)
+        await wait_for_row(lambda row: not row["available"])
+        assert not bridge.watched_bindings
+        registry.async_get_or_create("sensor", "example", "other", suggested_object_id="desk")
+        hass.states.async_set(old, "97")
+        registry.async_update_entity(new, disabled_by=None)
+        hass.states.async_set(new, "51")
+        await wait_for_row(lambda row: row.get("state") == "51")
+        assert set(bridge.watched_bindings) == {new}
+        registry.async_remove(new)
+        await wait_for_row(lambda row: not row["available"])
+        assert not bridge.watched_bindings
+        assert all(row.get("state") != "97" for f in bridge.ws.frames for row in f["rows"])
+    finally:
+        await bridge.close()
 
 
 async def test_reenabling_shared_entity_resumes_template(flow_hass, paired_entry):
@@ -100,7 +168,7 @@ async def test_reenabling_shared_entity_resumes_template(flow_hass, paired_entry
         result = await request(bridge, "subscribe", bindings=bindings)
         assert not any(row["available"] for row in result["rows"])
         assert not bridge.watched_bindings
-        assert bridge.template_registry_ids == {shared.entity_id}
+        assert bridge.registry_only_ids == {shared.entity_id}
         # A change to the unshared entity alone must not trigger a new snapshot.
         registry.async_update_entity(private.entity_id, disabled_by=None)
         hass.states.async_set(private.entity_id, "51")
@@ -114,6 +182,48 @@ async def test_reenabling_shared_entity_resumes_template(flow_hass, paired_entry
                 await asyncio.sleep(.02)
         assert set(bridge.watched_bindings) == {shared.entity_id}
         assert not any(row.get("state") == "51" for frame in bridge.ws.frames for row in frame.get("rows", []))
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.parametrize("options", [{}, {VIEW: ["sensor.external_meter"]}, {CONTROL_ALL_LIGHTS: True, VIEW: []}])
+async def test_state_only_subscription_before_first_reading(flow_hass, paired_entry, options):
+    hass = flow_hass
+    hass.config_entries.async_update_entry(paired_entry, options=options)
+    allowed = "light.external" if CONTROL_ALL_LIGHTS in options else "sensor.external_meter"
+    bridge = DesktopBridge(hass, paired_entry, Socket())
+    try:
+        bindings = [{"entity_id": allowed}, {"entity_id": allowed, "registry_id": "deleted-id"}]
+        if options:
+            bindings.append({"entity_id": "sensor.private"})
+        result = await request(bridge, "subscribe", bindings=bindings)
+        assert result["ok"] and not any(row["available"] for row in result["rows"])
+        assert set(bridge.watched_bindings) == {allowed}
+        hass.states.async_set("sensor.private", "private value")
+        hass.states.async_set(allowed, "on")
+        async with asyncio.timeout(3):
+            while not any(frame["type"] == "desktop_states" for frame in bridge.ws.frames):
+                await asyncio.sleep(.02)
+        row, = bridge.ws.frames[-1]["rows"]
+        assert row["entity_id"] == allowed and row["available"] and row["state"] == "on"
+    finally:
+        await bridge.close()
+
+
+async def test_template_receives_first_state_of_permitted_light(flow_hass, paired_entry):
+    entity_id = "light.first_state"
+    flow_hass.config_entries.async_update_entry(paired_entry, options={VIEW: [], CONTROL_ALL_LIGHTS: True})
+    bridge = DesktopBridge(flow_hass, paired_entry, Socket())
+    try:
+        source = "{{ states('light.first_state') }}"
+        result = await request(bridge, "subscribe", bindings=[{"template": source}])
+        assert result["ok"] and not result["rows"][0]["available"]
+        assert set(bridge.watched_bindings) == {entity_id}
+        flow_hass.states.async_set(entity_id, "on")
+        async with asyncio.timeout(3):
+            while not any(frame["type"] == "desktop_states" for frame in bridge.ws.frames):
+                await asyncio.sleep(.02)
+        assert bridge.ws.frames[-1]["rows"][0]["state"] == "on"
     finally:
         await bridge.close()
 
@@ -198,13 +308,18 @@ async def test_access_mode_honours_visible_entities_and_legacy_empty_controls(fl
     await bridge.close()
 
 
-async def test_same_entity_id_in_two_home_assistant_installations(flow_hass, paired_entry, tmp_path):
+async def second_home(tmp_path):
     other = HomeAssistant(str(tmp_path / "other"))
     other.config_entries = ConfigEntries(other, {})
     await other.config_entries.async_initialize()
     dr.async_setup(other)
     await dr.async_load(other, load_empty=True)
     await er.async_load(other, load_empty=True)
+    return other
+
+
+async def test_same_entity_id_in_two_home_assistant_installations(flow_hass, paired_entry, tmp_path):
+    other = await second_home(tmp_path)
     first = DesktopBridge(flow_hass, paired_entry, Socket())
     second = DesktopBridge(other, SimpleNamespace(options={DESKTOP_ACCESS: "view"}), Socket())
     entity = "light.lounge"
@@ -356,6 +471,238 @@ async def test_action_state_is_prompt_when_idle_and_batches_the_latest_reading(f
         await bridge.close()
 
 
+async def test_replacement_subscription_survives_full_read_queue(flow_hass, paired_entry):
+    bridge = DesktopBridge(flow_hass, paired_entry, Socket())
+    wait = asyncio.Event()
+    try:
+        for _ in range(12):
+            bridge._track(wait.wait())
+        flow_hass.states.async_set("sensor.desk", "21")
+        identifier = uuid.uuid4().hex
+        await bridge.submit({"id": identifier, "op": "subscribe", "bindings": [{"entity_id": "sensor.desk"}]})
+        async with asyncio.timeout(3):
+            while not bridge.ws.frames:
+                await asyncio.sleep(0)
+        assert bridge.ws.frames[0]["id"] == identifier
+        assert bridge.ws.frames[0]["rows"][0]["state"] == "21"
+    finally:
+        wait.set()
+        await bridge.close()
+
+
+async def test_full_read_queue_rejects_action_and_accepts_cancel(flow_hass, paired_entry):
+    bridge = DesktopBridge(flow_hass, paired_entry, Socket())
+    wait = asyncio.Event()
+    reads = [uuid.uuid4().hex for _ in range(12)]
+    async def slow_search(*_args):
+        await wait.wait()
+
+    try:
+        with patch.object(bridge.catalog, "search", side_effect=slow_search):
+            for identifier in reads:
+                await bridge.submit({"id": identifier, "op": "search", "query": ""})
+            await asyncio.sleep(0)
+            assert len(bridge.cancelable) == 12
+            action = uuid.uuid4().hex
+            with patch.object(bridge, "_action") as run:
+                await bridge.submit({"id": action, "op": "action"})
+                assert bridge.ws.frames[-1]["id"] == action
+                assert not bridge.ws.frames[-1]["ok"] and "was not run" in bridge.ws.frames[-1]["message"]
+                run.assert_not_called()
+            bridge.recent.extend([flow_hass.loop.time()] * 40)
+            cancel = uuid.uuid4().hex
+            await bridge.submit({"id": cancel, "op": "cancel", "target": reads[0]})
+            assert bridge.ws.frames[-1]["id"] == cancel and bridge.ws.frames[-1]["ok"]
+            await asyncio.gather(bridge.cancelable[reads[0]], return_exceptions=True)
+            assert reads[0] not in bridge.cancelable
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.parametrize("current_state", ["available", "unavailable"])
+async def test_history_preview_uses_each_recorded_unit(flow_hass, paired_entry, current_state):
+    entity_id = "sensor.history_fixture"
+    records = []
+    for value, attrs in (("32", {"unit_of_measurement": "°F", "private_note": "omit"}),
+                         ("unknown", {}), ("0", {"unit_of_measurement": "°C"}), ("42", {})):
+        flow_hass.states.async_set(entity_id, value, attrs)
+        records.append(flow_hass.states.get(entity_id))
+    if current_state == "unavailable":
+        flow_hass.states.async_set(entity_id, "unavailable")
+    bridge = DesktopBridge(flow_hass, paired_entry, Socket())
+    try:
+        recorder = SimpleNamespace(async_add_executor_job=flow_hass.async_add_executor_job)
+        with patch("homeassistant.components.recorder.get_instance", return_value=recorder), \
+             patch("homeassistant.components.recorder.history.get_significant_states",
+                   return_value={entity_id: records}) as fetch:
+            reply = await request(bridge, "detail", binding={"entity_id": entity_id}, kind="history")
+        assert reply["ok"], reply
+        assert fetch.call_args.kwargs["no_attributes"] is False
+        assert reply["data"]["points"] == [
+            {"time": records[0].last_updated.isoformat(), "value": 32, "unit": "°F"},
+            {"time": records[1].last_updated.isoformat(), "value": None},
+            {"time": records[2].last_updated.isoformat(), "value": 0, "unit": "°C", "break_before": True},
+            {"time": records[3].last_updated.isoformat(), "value": 42},
+        ]
+        begin, end = fetch.call_args.args[1:3]
+        assert reply["data"]["start"] == begin.isoformat() and reply["data"]["end"] == end.isoformat()
+        assert (end - begin).total_seconds() == 3600
+    finally:
+        await bridge.close()
+
+
+async def test_recorder_history_rechecks_grant_during_current_outage(flow_hass, paired_entry):
+    entity_id = "sensor.offline"
+    flow_hass.states.async_set(entity_id, "unavailable")
+    flow_hass.config_entries.async_update_entry(paired_entry, options={VIEW: [entity_id]})
+    bridge = DesktopBridge(flow_hass, paired_entry, Socket())
+
+    async def revoke(*args):
+        flow_hass.config_entries.async_update_entry(paired_entry, options={VIEW_ALL: False})
+        return {"points": [{"value": 8654}]}
+
+    try:
+        with patch("custom_components.what.desktop_bridge.detail", side_effect=revoke) as fetch:
+            reply = await request(bridge, "detail", binding={"entity_id": entity_id}, kind="history")
+            fetch.assert_awaited_once()
+            assert not reply["ok"] and "data" not in reply
+    finally:
+        await bridge.close()
+
+
+async def test_history_preserves_temperature_differences(flow_hass):
+    from custom_components.what.desktop_details import _history_points
+
+    entity_id = "sensor.distance_to_tjmax"
+    records = []
+    for value, unit, kind in [(20, "°C", "temperature_delta"), (36, "°F", "temperature_delta"),
+                              (36, "°F", "temperature")]:
+        flow_hass.states.async_set(entity_id, str(value), {"unit_of_measurement": unit, "device_class": kind})
+        records.append(flow_hass.states.get(entity_id))
+    with patch("homeassistant.components.recorder.history.get_significant_states", return_value={entity_id: records}):
+        result = await flow_hass.async_add_executor_job(_history_points, flow_hass, entity_id)
+    assert [point.get("temperature_delta", False) for point in result["points"]] == [True, True, False]
+
+
+async def test_history_downsampling_preserves_an_outage_between_retained_samples(flow_hass):
+    from custom_components.what.desktop_details import _history_points
+
+    entity_id = "sensor.dense_history"
+    records = []
+    for index in range(241):
+        flow_hass.states.async_set(entity_id, "unavailable" if index == 1 else str(index))
+        records.append(flow_hass.states.get(entity_id))
+    with patch("homeassistant.components.recorder.history.get_significant_states", return_value={entity_id: records}):
+        result = await flow_hass.async_add_executor_job(_history_points, flow_hass, entity_id)
+    points = result["points"]
+    assert len(points) == 120
+    assert points[0]["value"] == 0 and points[-1]["value"] == 240
+    assert points[1]["value"] == 2 and points[1]["break_before"] is True
+
+
+async def test_local_reading_origin_is_registry_scoped_and_permission_checked(flow_hass, paired_entry):
+    hass = flow_hass
+    registry = er.async_get(hass)
+    reading = "cpu_0"
+    pc = paired_entry.unique_id
+    paired_entry.runtime_data = SimpleNamespace(readings={reading: {"id": reading}})
+    local = registry.async_get_or_create("sensor", "what", f"{pc}_{reading}", config_entry=paired_entry)
+    other = registry.async_get_or_create("sensor", "what", f"other_{reading}")
+    foreign = registry.async_get_or_create("sensor", "other", f"{pc}_{reading}")
+    for item in (local, other, foreign):
+        hass.states.async_set(item.entity_id, "40")
+    bridge = DesktopBridge(hass, paired_entry, Socket())
+    try:
+        bindings = [{"registry_id": item.id, "entity_id": item.entity_id, "prefer_local": True}
+                    for item in (local, other, foreign)]
+        first = await request(bridge, "subscribe", bindings=bindings)
+        hot, *remote = first["rows"]
+        assert (hot["local_pc"], hot["local_reading_id"]) == (pc, reading)
+        assert "state" not in hot and local.entity_id not in bridge.watched_bindings
+        assert all(row["state"] == "40" and "local_reading_id" not in row for row in remote)
+        assert set(bridge.watched_bindings) == {other.entity_id, foreign.entity_id}
+        registry.async_update_entity(local.entity_id, new_entity_id="sensor.renamed_local")
+        await hass.async_block_till_done()
+        assert bridge._watch()[0]["entity_id"] == "sensor.renamed_local"
+        hass.config_entries.async_update_entry(paired_entry, options={VIEW_ALL: False, VIEW: []})
+        await hass.async_block_till_done()
+        revoked = (await request(bridge, "subscribe", bindings=bindings))["rows"][0]
+        assert not revoked["available"] and "local_reading_id" not in revoked
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("scenario", ["first", "replacement", "reconnect", "update"])
+async def test_large_selector_never_disrupts_other_widgets(flow_hass, paired_entry, reverse, scenario):
+    from custom_components.what.mqtt_transport import decode, encode
+
+    hass = flow_hass
+    choice, ordinary = "input_select.choices", "sensor.office"
+    hass.services.async_register("input_select", "select_option", lambda call: None)
+
+    def set_options(value):
+        options = [value * 220 + str(i) for i in range(256)]
+        hass.states.async_set(choice, options[0], {"options": options})
+        return options
+
+    options = set_options("😀" if scenario == "first" else "自")
+    hass.states.async_set(ordinary, "42")
+    await hass.async_block_till_done()
+    bridge = DesktopBridge(hass, paired_entry, Socket())
+    bindings = [{"entity_id": choice}, {"entity_id": ordinary}]
+    if reverse:
+        bindings.reverse()
+
+    async def wait_for_state(entity_id, state):
+        async with asyncio.timeout(3):
+            while True:
+                for frame in bridge.ws.frames:
+                    if frame["type"] != "desktop_states" or frame["id"] != bridge.subscription_id:
+                        continue
+                    for row in frame["rows"]:
+                        if row["entity_id"] == entity_id and row["state"] == state:
+                            return row
+                await asyncio.sleep(.01)
+
+    try:
+        if scenario != "first":
+            # Dropping the redundant attribute copy preserves every action option.
+            original = bridge.catalog.row(bindings[int(reverse)])
+            assert len(json.dumps(original).encode()) > 500_000
+            result = await request(bridge, "subscribe", bindings=bindings)
+            assert result["ok"] and result["snapshot_complete"]
+            assert result["rows"][int(reverse)]["actions"][0]["fields"][0]["options"] == options
+            if scenario == "reconnect":
+                await bridge.close()
+                bridge = DesktopBridge(hass, paired_entry, Socket())
+            set_options("😀")
+        if scenario == "update":
+            oversized = await wait_for_state(choice, "unavailable")
+        else:
+            result = await request(bridge, "subscribe", bindings=bindings)
+            assert result["ok"] and result["snapshot_complete"]
+            oversized = result["rows"][int(reverse)]
+        assert bridge.subscription_id == result["id"]
+        assert result["rows"][int(not reverse)]["state"] == "42"
+        assert oversized["entity_id"] == choice and choice in oversized["message"]
+        assert not oversized["available"] and not oversized["actions"] and not oversized["attributes"]
+        assert set(bridge.watched_bindings) == {choice, ordinary}
+        # Malformed requests still leave the current subscription intact.
+        rejected = await request(bridge, "subscribe", bindings=[{"entity_id": 42}])
+        assert not rejected["ok"] and bridge.subscription_id == result["id"]
+        hass.states.async_set(ordinary, "52")
+        assert (await wait_for_state(ordinary, "52"))["available"]
+        recovered = set_options("x")
+        row = await wait_for_state(choice, recovered[0])
+        assert row["available"] and row["actions"][0]["fields"][0]["options"] == recovered
+        for seq, frame in enumerate(bridge.ws.frames):
+            assert len(json.dumps(frame).encode()) <= 500_000
+            assert decode("test", "ha", encode("test", "ha", "e", "s", seq, frame))[1] == frame
+    finally:
+        await bridge.close()
+
+
 async def test_change_during_chunked_snapshot_arrives_after_initial_values(flow_hass, paired_entry):
     hass = flow_hass
     lamp, other = "light.desk", "sensor.outside"
@@ -371,13 +718,13 @@ async def test_change_during_chunked_snapshot_arrives_after_initial_values(flow_
                 await release.wait()
 
     bridge = DesktopBridge(hass, paired_entry, SlowSocket())
-    def chunks(rows):
+    def chunks(rows, **kwargs):
         return ([row] for row in rows)
 
     try:
         with patch.object(bridge, "_chunks", chunks):
-            bridge.submit({"id": uuid.uuid4().hex, "op": "subscribe",
-                           "bindings": [{"entity_id": other}, {"entity_id": lamp}]})
+            await bridge.submit({"id": uuid.uuid4().hex, "op": "subscribe",
+                                 "bindings": [{"entity_id": other}, {"entity_id": lamp}]})
             async with asyncio.timeout(2):
                 await first_chunk.wait()
                 hass.states.async_set(lamp, "on")
@@ -387,6 +734,7 @@ async def test_change_during_chunked_snapshot_arrives_after_initial_values(flow_
                 while len(bridge.ws.frames) < 3:
                     await asyncio.sleep(0)
         assert [f["rows"][0]["state"] for f in bridge.ws.frames] == ["10", "off", "on"]
+        assert [f.get("snapshot_complete") for f in bridge.ws.frames] == [False, True, None]
     finally:
         release.set()
         await bridge.close()
@@ -672,14 +1020,14 @@ async def test_detail_revocation_and_cancel(flow_hass, paired_entry):
     with patch("custom_components.what.desktop_bridge.detail", side_effect=delayed):
         identifier = uuid.uuid4().hex
         msg = {"op":"detail", "id":identifier, "binding":binding, "kind":"camera"}
-        bridge.submit(msg)
+        await bridge.submit(msg)
         await asyncio.wait_for(started.wait(), 1)
         assert (await request(bridge, "cancel", target=identifier))["ok"]
         await hass.async_block_till_done()
         await asyncio.sleep(0)
         assert identifier not in bridge.cancelable
         started.clear()
-        bridge.submit({**msg, "id":uuid.uuid4().hex})
+        await bridge.submit({**msg, "id":uuid.uuid4().hex})
         await asyncio.wait_for(started.wait(), 1)
         hass.config_entries.async_update_entry(paired_entry, options={VIEW_ALL: False})
         release.set()
@@ -823,6 +1171,8 @@ async def test_automatic_widget_separates_live_capabilities_from_per_pc_actions(
     ("vacuum", 32, {"fan_speed_list": ["quiet", "power"]}, "set_fan_speed", {"fan_speed": "quiet"}),
     ("valve", 4, {"current_position": 20}, "set_valve_position", {"position": 75}),
     ("lawn_mower", 4, {}, "dock", {}),
+    ("lawn_mower", 9, {}, "stop", {}),
+    ("select", 0, {"options": ["Day", "Night"]}, "select_option", {"option": "Night"}),
     ("lock", 1, {"code_format": r"^\d+$"}, "open", {"code": "1928"}),
     ("alarm_control_panel", 16, {}, "alarm_arm_custom_bypass", {}),
     ("camera", 1, {}, "turn_off", {}),
@@ -840,7 +1190,7 @@ async def test_automatic_domain_action_is_scoped_and_feature_gated(flow_hass, pa
                                                                     attributes, service, data):
     hass = flow_hass
     entity = domain + ".desk"
-    initial = "unknown" if domain in ("notify", "image_processing") else "on"
+    initial = "unknown" if domain in ("notify", "image_processing", "select") else "on"
     hass.states.async_set(entity, initial, {"supported_features": features, **attributes})
     calls = []
 
@@ -937,6 +1287,12 @@ async def test_scoped_calendar_weather_and_snapshot_details(flow_hass, paired_en
         with PillowImage.open(BytesIO(base64.b64decode(reply["data"]["image"].split(",", 1)[1]))) as decoded:
             assert decoded.size == (1, 1) and decoded.getpixel((0, 0))[2] > 240
         capture.assert_awaited_once_with(hass, ids[0], width=320, height=180)
+    oversized = BytesIO()
+    PillowImage.new("1", (4001, 4000)).save(oversized, format="PNG")
+    with patch("homeassistant.components.camera.async_get_image",
+               return_value=SimpleNamespace(content_type="image/png", content=oversized.getvalue())):
+        reply = await request(bridge, "detail", binding={"entity_id": ids[0]}, kind="camera")
+        assert not reply["ok"] and reply["message"] == "The image exceeds the preview resolution limit."
     reply = await request(bridge, "detail", binding={"entity_id": ids[1]}, kind="weather")
     assert reply["data"]["forecast"] == [{"temperature": 12, "condition": "sunny"}]
     reply = await request(bridge, "detail", binding={"entity_id": ids[2]}, kind="calendar")
@@ -1054,6 +1410,77 @@ async def test_read_and_control_picker_compatibility(flow_hass, paired_entry):
                            ("control:light", ["light.control"]), ("numeric", ["sensor.energy"])):
         assert [r["entity_id"] for r in (await request(bridge, "search", kind=kind))["rows"]] == expected
     await bridge.close()
+
+
+async def test_watched_script_refreshes_after_reregistration_without_state_change(flow_hass, paired_entry, tmp_path):
+    hass = flow_hass
+    calls = []
+
+    @callback
+    def record(call):
+        calls.append(call.data)
+
+    hass.states.async_set("script.timer", "off")
+    hass.services.async_register("script", "timer", record)
+    hass.services.async_register("script", "turn_on", record)
+    hass.config_entries.async_update_entry(paired_entry, options={CONTROL: ["script.timer"]})
+    await hass.async_block_till_done()
+    bridge = DesktopBridge(hass, paired_entry, Socket())
+    binding = {"entity_id": "script.timer"}
+    other = await second_home(tmp_path)
+    second = DesktopBridge(other, SimpleNamespace(options={CONTROL: ["script.timer"]}), Socket())
+
+    def fields(name):
+        return {"script": {"timer": {"fields": {name: {"required": True, "selector": {"text": {}}}}}}}
+
+    def field_name(frame):
+        return frame["rows"][0]["actions"][0]["fields"][0]["name"]
+
+    try:
+        other.states.async_set("script.timer", "off")
+        other.services.async_register("script", "timer", record)
+        other.services.async_register("script", "turn_on", record)
+        await other.async_block_till_done()
+        schemas = {hass: fields("morning"), other: fields("afternoon")}
+        with patch("custom_components.what.desktop_bridge.async_get_all_descriptions",
+                   side_effect=schemas.get) as descriptions:
+            initial = await request(bridge, "subscribe", bindings=[binding])
+            assert field_name(initial) == "morning"
+            assert field_name(await request(second, "subscribe", bindings=[binding])) == "afternoon"
+            schemas[hass] = fields("evening")
+            hass.services.async_remove("script", "timer")
+            hass.services.async_register("script", "timer", record)
+            async with asyncio.timeout(3):
+                while field_name(bridge.ws.frames[-1]) != "evening":
+                    await asyncio.sleep(.01)
+            assert bridge.ws.frames[-1]["id"] == initial["id"]
+            assert descriptions.await_count == 3
+            assert not (await request(bridge, "action", action="script.timer", binding=binding,
+                                      data={"morning": "one"}))["ok"]
+            assert not calls
+            assert (await request(bridge, "action", action="script.timer", binding=binding,
+                                  data={"evening": "two"}))["ok"]
+            assert calls == [{"entity_id": "script.timer", "variables": {"evening": "two"}}]
+            # Removing the last field must invalidate a draft without a state
+            # change, even if another home has an entity with the same ID.
+            schemas[hass] = {"script": {"timer": {"fields": {}}}}
+            hass.services.async_remove("script", "timer")
+            hass.services.async_register("script", "timer", record)
+            async with asyncio.timeout(3):
+                while bridge.ws.frames[-1]["type"] != "desktop_states":
+                    await asyncio.sleep(.01)
+            assert bridge.ws.frames[-1]["rows"][0]["actions"][0]["fields"] == []
+            assert not (await request(bridge, "action", action="script.timer", binding=binding,
+                                      data={"evening": "draft"}))["ok"]
+            assert len(calls) == 1
+            assert len(second.ws.frames) == 1 and field_name(second.ws.frames[0]) == "afternoon"
+            assert (await request(second, "action", action="script.timer", binding=binding,
+                                  data={"afternoon": "three"}))["ok"]
+            assert calls[-1] == {"entity_id": "script.timer", "variables": {"afternoon": "three"}}
+    finally:
+        await second.close()
+        await other.async_stop()
+        await bridge.close()
 
 
 async def test_script_field_validation_and_uncertain_action(flow_hass, paired_entry):

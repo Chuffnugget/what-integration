@@ -3,6 +3,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN
 from .coordinator import WhatCoordinator
@@ -19,6 +20,8 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
     setup_remote(hass)
     from .display_service import register_display_service
     register_display_service(hass)
+    from .recorder_service import register_recorder_service
+    register_recorder_service(hass)
     register_services(hass)
     from .announcements import register_speech_service
     register_speech_service(hass)
@@ -29,7 +32,8 @@ async def async_setup(hass: HomeAssistant, config) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = WhatCoordinator(hass, entry)
-    await coordinator.async_connect()
+    last_seen = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{entry.unique_id}_app_last_seen")
+    await coordinator.async_connect(restore_offline=last_seen is not None)
     entry.runtime_data = coordinator
     from homeassistant.helpers import device_registry as dr
     from .device_groups import device_name

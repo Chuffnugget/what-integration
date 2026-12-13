@@ -49,6 +49,7 @@ def platforms(monkeypatch):
         "homeassistant.components.update": {"UpdateEntity": Entity, "UpdateEntityFeature": UpdateFeature},
         "what_under_test.entity": {"WhatEntity": Base},
         "what_under_test.beacn": {"discover_beacn": ignore},
+        "what_under_test.voicemeeter": {"discover_controls": ignore, "MixerNumber": Entity, "MixerSwitch": Entity},
         "what_under_test.icue": {"IcueEntity": Base, "discover": ignore},
         "what_under_test.icue_lighting": {"LightingEntity": Base, "discover_lighting": ignore},
         "what_under_test.displays": {"discover_displays": ignore},
