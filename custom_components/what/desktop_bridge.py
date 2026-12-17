@@ -17,7 +17,7 @@ from yarl import URL
 
 from .desktop_catalog import ADVANCED, CONTROL, CONTROL_ALL_LIGHTS, PRESETS, DesktopCatalog, access_mode, current_id, view_all
 from .desktop_controls import DesktopError, validate_fields
-from .desktop_details import detail, group_members
+from .desktop_details import SnapshotUnavailable, detail, group_members
 from . import desktop_templates
 
 _LOGGER = logging.getLogger(__name__)
@@ -210,7 +210,7 @@ class DesktopBridge:
                         group_binding = msg["binding"]
                         data = {}
                     else:
-                        data = {"data": await detail(self.hass, entity_id, kind)}
+                        data = {"data": await detail(self.hass, entity_id, kind, msg.get("prefer_stream") is True)}
                     if self._detail_entity(msg["binding"], kind) != entity_id:
                         raise DesktopError("The entity is unavailable.")
                 else:
@@ -220,6 +220,8 @@ class DesktopBridge:
                     raise DesktopError("This selection is too large. Choose fewer entities.")
         except DesktopError as err:
             reply = {"type": "desktop_result", "id": identifier, "ok": False, "message": str(err)[:256]}
+            if isinstance(err, SnapshotUnavailable):
+                reply["code"] = "snapshot_unavailable"
         except TimeoutError:
             message = ("Home Assistant could not confirm the action. Check the target before trying again."
                        if msg.get("op") == "action" else "Home Assistant did not respond in time.")

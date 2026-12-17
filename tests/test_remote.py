@@ -30,7 +30,14 @@ def modules(monkeypatch):
             self.last_update_success = True
         def async_set_update_error(self, error):
             self.last_update_success = False
+    def entity_registry(hass):
+        counts = getattr(hass, "enabled_entity_counts", {})
+        entities = types.SimpleNamespace(get_enabled_count_for_config_entry_id=lambda key: counts.get(key, 0))
+        return types.SimpleNamespace(entities=entities)
+
     defs = {
+        'homeassistant.helpers.entity_platform': {'MAX_ENABLED_ENTITIES_PER_CONFIG_ENTRY': 10000},
+        'homeassistant.helpers.entity_registry': {'async_get': entity_registry},
         'homeassistant': {}, 'homeassistant.components': {}, 'homeassistant.components.http': {'HomeAssistantView': object},
         'homeassistant.config_entries': {'ConfigEntry': object}, 'homeassistant.core': {'HomeAssistant': object, 'callback': lambda fn: fn},
         'homeassistant.exceptions': {k: Error for k in ['ConfigEntryAuthFailed', 'ConfigEntryNotReady', 'HomeAssistantError']},

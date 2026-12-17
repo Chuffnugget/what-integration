@@ -76,6 +76,7 @@ def entity(identifier, domain="sensor", entry="entry", platform="what"):
         unique_id="pc_" + identifier,
         config_entry_id=entry,
         platform=platform,
+        disabled_by=None,
         domain=domain,
     )
 

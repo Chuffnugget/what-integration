@@ -56,6 +56,7 @@ class WhatClient:
         self.transport_switch = False
         self.command_clock = None
         self.entity_resolver = None
+        self.entity_capacity = None
         self.desktop_factory = None
         self.desktop_enabled = False
         self.desktop_active = False
@@ -164,9 +165,12 @@ class WhatClient:
                         or any(not isinstance(key, str) or not 1 <= len(key) <= MAX_READING_ID for key in keys)):
                     raise ProtocolError("Invalid UI feedback request")
                 entities = self.entity_resolver(keys) if self.entity_resolver else []
+                feedback = {"type": "ui_feedback", "id": identifier, "entities": entities[:32]}
+                capacity = self.entity_capacity() if self.entity_capacity else None
+                if capacity is not None:
+                    feedback["ha_enabled_entities"], feedback["ha_entity_limit"] = capacity
                 async with asyncio.timeout(max(0, deadline - time.monotonic())):
-                    await self.ws.send_json({"type": "ui_feedback", "id": identifier,
-                                             "entities": entities[:32]})
+                    await self.ws.send_json(feedback)
                 # UI requests cannot extend the telemetry freshness deadline.
                 continue
             if isinstance(message, dict) and message.get("type") == "command_result":

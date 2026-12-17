@@ -1,8 +1,9 @@
-"""Administrator-managed Desktop permissions and fixed actions for one paired PC."""
+"""Manage Desktop permissions, saved actions and entity cleanup for one paired PC."""
 from __future__ import annotations
 
 import json
 import uuid
+from dataclasses import dataclass
 
 import voluptuous as vol
 from homeassistant import config_entries
@@ -14,6 +15,25 @@ from .desktop_catalog import (
     ADVANCED, CONTROL, CONTROL_ALL_LIGHTS, DESKTOP_ACCESS, PRESETS, VIEW, VIEW_ALL,
     access_mode, current_id, stable_keys, view_all,
 )
+from .entity_maintenance import EntityMaintenance
+
+
+_CLEANUP_PAGE_SIZE = 50
+
+
+@dataclass(frozen=True)
+class _CleanupReview:
+    """One flow owns the list it displayed, even if another tab starts a review."""
+
+    bridge: EntityMaintenance
+    token: str
+    entities: tuple[str, ...]
+    disabled_only: bool
+
+    def summary(self, pc):
+        count = len(self.entities)
+        return {"pc": pc, "count": str(count), "enabled": "0" if self.disabled_only else str(count),
+                "disabled": str(count) if self.disabled_only else "0"}
 
 
 def access_selector():
@@ -25,6 +45,7 @@ def access_selector():
 class DesktopOptionsFlow(config_entries.OptionsFlow):
     _editing = None
     _sharing = None
+    _cleanup: _CleanupReview | None = None
 
     def _save(self, **changes):
         options = self.config_entry.options
@@ -36,7 +57,103 @@ class DesktopOptionsFlow(config_entries.OptionsFlow):
         steps = ["entities", "add_action"]
         if self.config_entry.options.get(PRESETS):
             steps.extend(("edit_action", "remove_action"))
+        steps.append("cleanup")
         return self.async_show_menu(step_id="init", menu_options=steps)
+
+    def _cleanup_bridge(self):
+        return getattr(getattr(self.config_entry, "runtime_data", None), "entity_maintenance", None)
+
+    async def async_step_cleanup(self, user_input=None):
+        self._cleanup = None
+        bridge = self._cleanup_bridge()
+        if bridge is None:
+            return self.async_abort(reason="cleanup_unavailable")
+        if user_input is None:
+            return self.async_show_form(
+                step_id="cleanup", description_placeholders={"pc": self.config_entry.title},
+                data_schema=vol.Schema({
+                    vol.Required("disabled_only", default=False): selector.BooleanSelector(),
+                }),
+            )
+        disabled_only = user_input["disabled_only"]
+        try:
+            preview = await bridge.async_device_action("preview", disabled_only=disabled_only)
+        except HomeAssistantError:
+            return self.async_abort(reason="cleanup_unavailable")
+        if preview["count"] != len(preview["entities"]):
+            return self.async_abort(reason="cleanup_invalid")
+        if not preview["count"]:
+            return self.async_abort(reason="cleanup_empty")
+        self._cleanup = _CleanupReview(bridge, preview["token"], tuple(preview["entities"]), disabled_only)
+        return await self.async_step_cleanup_review()
+
+    async def async_step_cleanup_review(self, user_input=None):
+        review = self._cleanup
+        if review is None or self._cleanup_bridge() is not review.bridge:
+            return self.async_abort(reason="cleanup_invalid")
+        pages = (len(review.entities) + _CLEANUP_PAGE_SIZE - 1) // _CLEANUP_PAGE_SIZE
+        page = 1
+        if user_input is not None:
+            if user_input["action"] == "cancel":
+                return self.async_abort(reason="cleanup_cancelled")
+            if not review.bridge.continue_device_review(review.token):
+                return self.async_abort(reason="cleanup_invalid")
+            if user_input["action"] == "confirm":
+                return await self.async_step_cleanup_confirm()
+            page = int(user_input["page"])
+
+        fields = {}
+        actions = ["confirm", "cancel"]
+        if pages > 1:
+            actions.insert(0, "show_page")
+            fields[vol.Required("page", default=page)] = selector.NumberSelector(
+                selector.NumberSelectorConfig(min=1, max=pages, step=1, mode=selector.NumberSelectorMode.BOX)
+            )
+        fields[vol.Required("action")] = selector.SelectSelector(selector.SelectSelectorConfig(
+            options=actions, translation_key="cleanup_navigation", mode=selector.SelectSelectorMode.LIST,
+        ))
+        start = (page - 1) * _CLEANUP_PAGE_SIZE
+        return self.async_show_form(
+            step_id="cleanup_review", data_schema=vol.Schema(fields),
+            description_placeholders={
+                **review.summary(self.config_entry.title), "page": str(page), "pages": str(pages),
+                "entities": "\n".join(review.entities[start:start + _CLEANUP_PAGE_SIZE]),
+            },
+        )
+
+    async def async_step_cleanup_confirm(self, user_input=None):
+        review = self._cleanup
+        if review is None or self._cleanup_bridge() is not review.bridge:
+            return self.async_abort(reason="cleanup_invalid")
+        if user_input is None:
+            # A stale form cannot authorize a newer review with a plain "yes".
+            count = len(review.entities)
+            choices = [
+                {"value": "cancel", "label": "Cancel"},
+                {"value": review.token, "label": "Remove the listed entity" if count == 1
+                 else f"Remove all {count} listed entities"},
+            ]
+            return self.async_show_form(
+                step_id="cleanup_confirm", description_placeholders=review.summary(self.config_entry.title),
+                data_schema=vol.Schema({
+                    vol.Required("approval"): selector.SelectSelector(selector.SelectSelectorConfig(
+                        options=choices, mode=selector.SelectSelectorMode.LIST,
+                    )),
+                }),
+                last_step=True,
+            )
+        self._cleanup = None
+        if user_input["approval"] == "cancel":
+            return self.async_abort(reason="cleanup_cancelled")
+        if user_input["approval"] != review.token:
+            return self.async_abort(reason="cleanup_invalid")
+        try:
+            result = await review.bridge.async_device_action("remove", token=review.token)
+        except HomeAssistantError:
+            return self.async_abort(reason="cleanup_invalid")
+        # Do not save or replace the PC's options when managing its registrations.
+        reason = "cleanup_removed" if result["status"] == "removed" else "cleanup_interrupted"
+        return self.async_abort(reason=reason, description_placeholders={"count": str(result["count"])})
 
     async def async_step_entities(self, user_input=None):
         options = self.config_entry.options

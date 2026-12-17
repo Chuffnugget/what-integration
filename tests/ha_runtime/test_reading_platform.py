@@ -36,6 +36,36 @@ def _rows():
 
 
 @pytest.mark.asyncio
+async def test_capacity_tracks_this_pc_across_platforms_and_reloads_after_cleanup(flow_hass, paired_entry):
+    from unittest.mock import AsyncMock
+    from homeassistant.helpers import entity_platform, entity_registry as er
+
+    coordinator, _, _, _ = _platform(flow_hass, paired_entry)
+    registry = er.async_get(flow_hass)
+    pc = paired_entry.unique_id
+    registry.async_get_or_create("sensor", "what", "other_pc")
+    registry.async_get_or_create("sensor", "what", f"{pc}_disabled", config_entry=paired_entry,
+                                 disabled_by=er.RegistryEntryDisabler.USER)
+    capacity = coordinator.client.entity_capacity
+    assert capacity() == (0, entity_platform.MAX_ENABLED_ENTITIES_PER_CONFIG_ENTRY)
+    with patch.object(entity_platform, "MAX_ENABLED_ENTITIES_PER_CONFIG_ENTRY", 2):
+        registry.async_get_or_create("button", "what", f"{pc}_power", config_entry=paired_entry)
+        old = registry.async_get_or_create("sensor", "what", f"{pc}_old", config_entry=paired_entry)
+        assert capacity() == (2, 2)
+        coordinator._accept({"sensors": [], "selected_sensor_ids": ["disabled"]})
+        maintenance = coordinator.entity_maintenance
+        with patch.object(flow_hass.config_entries, "async_reload", AsyncMock()) as reload_entry:
+            preview = await maintenance.async_device_action("preview")
+            assert maintenance.state["entities"] == [old.entity_id]
+            assert capacity() == (2, 2)
+            await maintenance.async_device_action("remove", token=preview["token"])
+            reload_entry.assert_awaited_once_with(paired_entry.entry_id)
+            assert capacity() == (1, 2)
+    with patch.object(entity_platform, "MAX_ENABLED_ENTITIES_PER_CONFIG_ENTRY", None):
+        assert capacity() is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("online", [True, False])
 async def test_discovery_uses_latest_rows_once_and_yields(flow_hass, paired_entry, online):
     c, add, batches, cleanup = _platform(flow_hass, paired_entry)

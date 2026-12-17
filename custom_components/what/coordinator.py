@@ -463,6 +463,7 @@ class WhatCoordinator(DataUpdateCoordinator[dict]):
             device_id=self.entry.unique_id,
         )
         client.entity_resolver = self._entity_ids
+        client.entity_capacity = self._entity_capacity
         client.desktop_factory = self._desktop_session
         return client
 
@@ -470,6 +471,20 @@ class WhatCoordinator(DataUpdateCoordinator[dict]):
         from .desktop_bridge import DesktopBridge
 
         return DesktopBridge(self.hass, self.entry, socket, remote=self.transport != "local")
+
+    def _entity_capacity(self) -> tuple[int, int] | None:
+        """Read Core's indexed count for this PC across all entity platforms."""
+        from homeassistant.helpers import entity_platform, entity_registry
+
+        # Use the same counter and threshold as Core. Omit optional feedback
+        # if either API changes rather than scanning the registry on every probe.
+        limit = getattr(entity_platform, "MAX_ENABLED_ENTITIES_PER_CONFIG_ENTRY", None)
+        count = getattr(entity_registry.async_get(self.hass).entities,
+                        "get_enabled_count_for_config_entry_id", None)
+        if type(limit) is not int or limit <= 0 or not callable(count):
+            return None
+        enabled = count(self.entry.entry_id)
+        return (enabled, limit) if type(enabled) is int and enabled >= 0 else None
 
     def _entity_ids(self, keys):
         """Return current registry IDs, including names changed by the user."""

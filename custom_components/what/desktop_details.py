@@ -1,14 +1,20 @@
 """On-demand, bounded detail views for an approved Desktop entity."""
 from __future__ import annotations
 
+import asyncio
 import base64
 from datetime import timedelta
 from io import BytesIO
 
 from PIL import Image, ImageOps
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
 from .desktop_controls import DesktopError, numeric
+
+
+class SnapshotUnavailable(DesktopError):
+    """A temporary capture failure on an otherwise available camera."""
 
 
 def group_members(catalog, binding):
@@ -36,14 +42,17 @@ def group_members(catalog, binding):
     return {"items": items}
 
 
-def _image_preview(image):
+def _image_preview(image, reject_placeholder=False):
     """Return a bounded still thumbnail without source metadata."""
     formats = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP", "image/gif": "GIF"}
-    fmt = formats.get(image.content_type)
+    mime = image.content_type.partition(";")[0].strip().lower()
+    fmt = formats.get("image/jpeg" if mime == "image/jpg" else mime)
     if not fmt or len(image.content) > 8 * 1024 * 1024:
         raise DesktopError("The image is too large or has an unsupported format.")
     try:
         with Image.open(BytesIO(image.content), formats=[fmt]) as source:
+            if reject_placeholder and source.size == (1, 1):
+                raise SnapshotUnavailable("Waiting for a picture from the camera.")
             if source.width * source.height > 16_000_000:
                 raise DesktopError("The image exceeds the preview resolution limit.")
             source.thumbnail((320, 320), Image.Resampling.LANCZOS)
@@ -62,6 +71,46 @@ def _image_preview(image):
     if output.tell() > 240_000:
         raise DesktopError("The image exceeds the preview size limit.")
     return {"image": f"data:{content_type};base64," + base64.b64encode(output.getvalue()).decode("ascii")}
+
+
+async def _camera_preview(hass, state, prefer_stream):
+    """Fetch only from the authorised entity, including when its still image stalls."""
+    from homeassistant.components.camera import (
+        CameraEntityFeature, Image as CameraImage, async_get_image, get_camera_from_entity_id,
+    )
+
+    attrs = state.attributes
+    if attrs.get("snapshot_supported") is False:
+        raise DesktopError("This camera only provides live video. Choose a camera that supports snapshots.")
+    # Creality's go2rtc bridge can keep returning its cached JPEG during backoff.
+    # Avoid starting a stream for ordinary static scenes or battery cameras.
+    bridged = attrs.get("snapshot_supported") is True and "go2rtc_stream_name" in attrs
+    if prefer_stream and bridged:
+        try:
+            # Leave time for the usual 10 s snapshot within the 15 s detail budget.
+            async with asyncio.timeout(4):
+                camera = get_camera_from_entity_id(hass, state.entity_id)
+                if CameraEntityFeature.STREAM in camera.supported_features:
+                    # HA owns the shared worker and its idle shutdown. The source
+                    # URL and camera credentials never leave Home Assistant.
+                    stream = camera.stream or await camera.async_create_stream()
+                    if stream is not None:
+                        frame = await stream.async_get_image(width=320, height=180, wait_for_next_keyframe=True)
+                        if frame:
+                            preview = await hass.async_add_executor_job(
+                                _image_preview, CameraImage("image/jpeg", frame), True
+                            )
+                            return {**preview, "stream_frame": True}
+        except (TimeoutError, HomeAssistantError, OSError, DesktopError):
+            pass  # A stream is optional. Retry the standard snapshot route below.
+    try:
+        image = await async_get_image(hass, state.entity_id, width=320, height=180)
+    except HomeAssistantError as err:
+        # HA 2026.9 used a plain error, newer versions supply a translation key.
+        if err.translation_key == "image_unavailable" or str(err) == "Unable to get image":
+            raise SnapshotUnavailable("Home Assistant could not get a new snapshot.") from err
+        raise DesktopError("Home Assistant could not access the camera.") from err
+    return await hass.async_add_executor_job(_image_preview, image, bridged)
 
 
 def _history_points(hass, entity_id):
@@ -100,7 +149,7 @@ def _history_points(hass, entity_id):
     return {"start": start.isoformat(), "end": now.isoformat(), "points": points}
 
 
-async def detail(hass, entity_id, kind):
+async def detail(hass, entity_id, kind, prefer_stream=False):
     if kind == "history":
         from homeassistant.components.recorder import get_instance
 
@@ -108,15 +157,12 @@ async def detail(hass, entity_id, kind):
     state = hass.states.get(entity_id)
     if state is None:
         raise DesktopError("The entity is unavailable.")
-    if kind in ("camera", "image") and state.domain == kind:
-        if kind == "camera":
-            from homeassistant.components.camera import async_get_image
+    if kind == "camera" and state.domain == kind:
+        return await _camera_preview(hass, state, prefer_stream)
+    if kind == "image" and state.domain == kind:
+        from homeassistant.components.image import async_get_image
 
-            image = await async_get_image(hass, entity_id, width=320, height=180)
-        else:
-            from homeassistant.components.image import async_get_image
-
-            image = await async_get_image(hass, entity_id)
+        image = await async_get_image(hass, entity_id)
         return await hass.async_add_executor_job(_image_preview, image)
     if kind == "todo" and state.domain == "todo":
         result = await hass.services.async_call("todo", "get_items", {"status": ["needs_action", "completed"]},

@@ -377,6 +377,26 @@ previews. Removal checks both the registry entry and its PC key again, so reusin
 an entity name cannot add a different reading to a reviewed list. UI entity
 lookups retain their installation name.
 
+An `entity_cleanup` request carries a fresh `id`, `review_version: 2`, operation,
+zero-based `page` and `disabled_only` boolean. `preview` freezes one group of
+eligible registrations for 120 seconds. The default group contains only enabled
+registrations. Both `preview` and `page` return status `preview`, the review
+version, scope, page, full count, token and up to 100 sorted IDs. Page requests
+and `remove` must match the token, origin, session and scope. Valid page requests
+reset the inactivity timer. Removal rechecks the enabled state and selection.
+Unversioned cleanup requests return an update message. Home Assistant's own
+options flow uses a separate confirmation tied to the exact displayed review.
+
+When the peers negotiate `ui_feedback_v1`, Home Assistant can include two optional
+integers in each `ui_feedback` reply to a `ui_probe`, even when no entity IDs were
+requested. `ha_enabled_entities` counts enabled entities across all platforms for
+this PC's configuration entry. `ha_entity_limit` is Home Assistant's limit for
+that entry. Both fields use the same authenticated session over API or MQTT.
+An absent pair means capacity is unknown. At or above the limit, Home Assistant
+cannot register new enabled entities. Removing stale entities through WHAT
+reloads the entry to retry registration. If you free space manually, reload
+the WHAT entry for that PC in Home Assistant.
+
 Remote-only onboarding stores explicitly supplied pairing credentials and enables
 the selected receiver. It creates no trusted readings until a full authenticated
 hello and validated snapshot arrive. MQTT HMAC checks use that installation's token,

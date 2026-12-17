@@ -273,12 +273,14 @@ Sensor Publishing** after a minute to compare outgoing changes by sensor.
 
 ## Entity cleanup
 
-Open the parent PC device, for example **WHAT · DESKTOP-PC**, and press
-**Preview Entity Cleanup**. Open its **Entity Cleanup** diagnostic to review the
-count and first 20 candidates, then press **Remove Previewed Entities**. A preview
-with no candidates says **Nothing to remove**. Removal is unavailable until a
-preview finds candidates, and the preview expires after two minutes. You can
-also use **WHAT Settings > Home Assistant Entities** while connected locally.
+Open **Settings > Devices & services > WHAT**, find the paired PC and select
+**Configure > Entity cleanup**. Review the IDs across all pages and confirm
+the total. The default review covers enabled entities. Disabled entities have
+a separate review because removing them frees no enabled slots.
+
+The PC device's **Preview Entity Cleanup** button gives a read-only summary.
+To remove entries, use **Configure** or the updated Windows app under
+**Settings > Home Assistant Entities**. Both require local sharing.
 
 Cleanup preserves selected readings even when unavailable, supported controls,
 diagnostics and other PCs. Only the reviewed entities can be removed; selection

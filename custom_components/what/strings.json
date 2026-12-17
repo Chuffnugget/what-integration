@@ -3,13 +3,39 @@
   "options": {
     "step": {
       "init": {
-        "title": "WHAT Desktop permissions",
-        "description": "Choose what this paired PC can see and control in this Home Assistant installation.",
+        "title": "WHAT settings",
+        "description": "Manage this PC’s Desktop permissions, saved actions and Home Assistant entities.",
         "menu_options": {
           "entities": "Shared entities",
           "add_action": "Add a saved action",
           "edit_action": "Edit a saved action",
-          "remove_action": "Remove a saved action"
+          "remove_action": "Remove a saved action",
+          "cleanup": "Entity cleanup"
+        }
+      },
+      "cleanup": {
+        "title": "Entity cleanup",
+        "description": "Review stale or unshared entities for **{pc}**. By default, the list includes only enabled entities. Selected readings stay protected, even when unavailable.\n\nCheck dashboards and automations for references before removing entities. Starting a new preview replaces any earlier review for this PC.",
+        "data": {
+          "disabled_only": "Review disabled entities only"
+        },
+        "data_description": {
+          "disabled_only": "Removing disabled entities frees no space under the enabled entity limit."
+        }
+      },
+      "cleanup_review": {
+        "title": "Review entities",
+        "description": "**{pc}** · {count} total · {enabled} enabled · {disabled} disabled\n\nPage {page} of {pages}. Confirmation covers **the full list across all pages**. The review expires after two minutes of inactivity.\n\n```\n{entities}\n```",
+        "data": {
+          "page": "Page number",
+          "action": "Next step"
+        }
+      },
+      "cleanup_confirm": {
+        "title": "Confirm entity removal",
+        "description": "Remove the full list across all pages for **{pc}**?\n\n**{count} total** · {enabled} enabled · {disabled} disabled\n\nWHAT checks the selection again before removal. Home Assistant removes eligible registrations and their custom settings. Recorder history stays intact.",
+        "data": {
+          "approval": "Choose an action"
         }
       },
       "entities": {
@@ -60,6 +86,14 @@
           "desktop_control_all_lights": "Includes current and future lights in this home."
         }
       }
+    },
+    "abort": {
+      "cleanup_unavailable": "Connect WHAT with local sharing enabled, then start a new cleanup preview.",
+      "cleanup_invalid": "The review expired or changed. Start a new preview to see the current list.",
+      "cleanup_empty": "No entities in this group need cleaning up.",
+      "cleanup_cancelled": "Cleanup cancelled. No entities were removed.",
+      "cleanup_interrupted": "Cleanup stopped after {count} removals. Review the remaining entities again.",
+      "cleanup_removed": "Cleanup complete. Entities removed · {count}"
     },
     "error": {
       "invalid_preset": "Enter a name and choose one registered action or device action. Its fixed targets and data must fit within 8 KB.",
@@ -706,6 +740,13 @@
     }
   },
   "selector": {
+    "cleanup_navigation": {
+      "options": {
+        "show_page": "Show the requested page",
+        "confirm": "Continue to confirmation for all pages",
+        "cancel": "Cancel cleanup"
+      }
+    },
     "connection": {
       "options": {
         "api": "WHAT API (Recommended)",

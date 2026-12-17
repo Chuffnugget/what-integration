@@ -266,6 +266,8 @@ async def test_platforms_reconnect_reload_and_unload(tmp_path, start_offline, ca
             missing = [entity.entity_id for entity in entities if not entity.disabled and hass.states.get(entity.entity_id) is None]
             assert not missing
             identities = {entity.unique_id: entity.entity_id for entity in entities}
+            assert "audit-pc_entity_cleanup_preview" in identities
+            assert "audit-pc_entity_cleanup_remove" not in identities
             flux = next(device for device in dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
                         if ("what", "audit-pc_module_flux") in device.identifiers)
             assert flux.name == "WHAT · Audit PC · f.lux" and flux.via_device_id == coordinator.parent_device_id

@@ -5,7 +5,7 @@ import json
 import uuid
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant.components.light import ColorMode, LightEntityFeature
@@ -1298,6 +1298,83 @@ async def test_scoped_calendar_weather_and_snapshot_details(flow_hass, paired_en
     reply = await request(bridge, "detail", binding={"entity_id": ids[2]}, kind="calendar")
     assert reply["data"]["events"] == [{"summary":"Lunch", "start":"12:00"}]
     await bridge.close()
+
+
+async def test_camera_recovers_from_cached_snapshots_without_crossing_grants(flow_hass, paired_entry):
+    from homeassistant.components.camera import CameraEntityFeature, Image
+    from homeassistant.exceptions import HomeAssistantError
+    from PIL import Image as PillowImage
+
+    def jpeg(colour, side=4):
+        buffer = BytesIO()
+        PillowImage.new("RGB", (side, side), colour).save(buffer, "JPEG")
+        return buffer.getvalue()
+
+    hass = flow_hass
+    entity_id = "camera.printer"
+    attrs = {"snapshot_supported": True, "go2rtc_stream_name": "private-stream",
+             "stream_source": "rtsp://private-source"}
+    hass.states.async_set(entity_id, "idle", attrs)
+    hass.states.async_set("camera.other", "idle", attrs)
+    hass.config_entries.async_update_entry(paired_entry, options={VIEW_ALL: False, VIEW: [entity_id]})
+    bridge = DesktopBridge(hass, paired_entry, Socket())
+    options = {"binding": {"entity_id": entity_id}, "kind": "camera"}
+    stream = SimpleNamespace(async_get_image=AsyncMock(side_effect=[jpeg("blue"), jpeg("green"), TimeoutError]))
+    camera = SimpleNamespace(stream=None, supported_features=CameraEntityFeature.STREAM)
+
+    async def create():
+        camera.stream = stream
+        return stream
+
+    camera.async_create_stream = AsyncMock(side_effect=create)
+    try:
+        with (patch("homeassistant.components.camera.get_camera_from_entity_id", return_value=camera) as lookup,
+              patch("homeassistant.components.camera.async_get_image", return_value=Image("image/jpeg", jpeg("red"))) as capture):
+            denied = await request(bridge, "detail", binding={"entity_id": "camera.other"}, kind="camera", prefer_stream=True)
+            assert not denied["ok"]
+            first = await request(bridge, "detail", **options)
+            assert first["ok"] and not first["data"].get("stream_frame")
+            lookup.assert_not_called()
+            one = await request(bridge, "detail", **options, prefer_stream=True)
+            two = await request(bridge, "detail", **options, prefer_stream=True)
+            assert one["data"]["stream_frame"] and two["data"]["stream_frame"]
+            assert len({result["data"]["image"] for result in (first, one, two)}) == 3
+            lookup.assert_called_with(hass, entity_id)
+            camera.async_create_stream.assert_awaited_once()
+            stream.async_get_image.assert_awaited_with(width=320, height=180, wait_for_next_keyframe=True)
+            assert "private-" not in str(bridge.ws.frames)
+            fallback = await request(bridge, "detail", **options, prefer_stream=True)
+            assert fallback["data"] == first["data"]
+            capture.return_value = Image("image/jpeg", jpeg("white", 1))
+            placeholder = await request(bridge, "detail", **options)
+            assert placeholder["code"] == "snapshot_unavailable" and "data" not in placeholder
+            for err in (HomeAssistantError("Unable to get image"),
+                        HomeAssistantError(translation_domain="camera", translation_key="image_unavailable")):
+                capture.side_effect = err
+                missing = await request(bridge, "detail", **options)
+                assert missing["code"] == "snapshot_unavailable"
+            hass.states.async_set(entity_id, "idle", {"snapshot_supported": False})
+            capture.reset_mock()
+            unsupported = await request(bridge, "detail", **options, prefer_stream=True)
+            assert not unsupported["ok"] and "live video" in unsupported["message"]
+            capture.assert_not_awaited()
+            hass.states.async_set(entity_id, "idle", {})
+            capture.side_effect = None
+            capture.return_value = Image("image/jpg; charset=binary", jpeg("red"))
+            ordinary = await request(bridge, "detail", **options, prefer_stream=True)
+            assert ordinary["data"] == first["data"]
+            assert lookup.call_count == 3
+
+            async def revoke(**_kwargs):
+                hass.config_entries.async_update_entry(paired_entry, options={VIEW_ALL: False})
+                return jpeg("yellow")
+
+            hass.states.async_set(entity_id, "idle", attrs)
+            stream.async_get_image.side_effect = revoke
+            revoked = await request(bridge, "detail", **options, prefer_stream=True)
+            assert not revoked["ok"] and "data" not in revoked
+    finally:
+        await bridge.close()
 
 
 async def test_scoped_image_and_todo_details(flow_hass, paired_entry):

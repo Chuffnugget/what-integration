@@ -19,9 +19,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     discover_commands(entry, async_add_entities)
     discover_flux(entry, async_add_entities)
     async_add_entities([RestartWhat(entry.runtime_data)])
-    async_add_entities([CleanupAction(entry.runtime_data, operation, name) for operation, name in (
-        ("preview", "Preview entity cleanup"), ("remove", "Remove previewed entities"),
-    )])
+    async_add_entities([CleanupPreview(entry.runtime_data)])
     from .beacn import discover_beacn
     discover_beacn(entry, async_add_entities, "button")
     from .wallpaper import WallpaperButton
@@ -63,24 +61,21 @@ class LightingLinkStop(LightingEntity, ButtonEntity):
         await self.send({"stop": True})
 
 
-class CleanupAction(WhatEntity, ButtonEntity):
-    """PC-level maintenance with a separate, time-limited review step."""
+class CleanupPreview(WhatEntity, ButtonEntity):
+    """Read-only shortcut. Only the options flow can confirm its own HA review."""
     _attr_entity_category = EntityCategory.CONFIG
     _attr_icon = "mdi:broom"
 
-    def __init__(self, coordinator, operation, name):
-        super().__init__(coordinator, "entity_cleanup_" + operation, name)
+    def __init__(self, coordinator):
+        super().__init__(coordinator, "entity_cleanup_preview", "Preview entity cleanup")
         self.coordinator_context = coordinator.entity_maintenance
-        self.operation = operation
 
     @property
     def available(self):
-        if self.operation == "remove":
-            return self.coordinator.entity_maintenance.can_remove
         return selection_is_fresh(self.coordinator)
 
     async def async_press(self):
-        await self.coordinator.entity_maintenance.async_device_action(self.operation)
+        await self.coordinator.entity_maintenance.async_device_action("preview")
 
 
 class RestartWhat(AppControlEntity, ButtonEntity):
