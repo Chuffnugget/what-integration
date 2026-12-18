@@ -43,7 +43,12 @@ class WindowsAlbumArt(WhatEntity, ImageEntity):
     _attr_content_type = "image/jpeg"
 
     def __init__(self, coordinator):
-        super().__init__(coordinator, IDENTIFIER, "Album art")
+        # sensor.py names sensor entities "<group> <name>" ("Media Artist", ...);
+        # mirror that composition so this image entity reads consistently
+        # beside the other media sensors instead of a bare "Album art".
+        row = coordinator.readings.get(IDENTIFIER) or {}
+        label = f"{row.get('group', 'Media')} {row.get('name', 'Album art')}".strip()
+        super().__init__(coordinator, IDENTIFIER, label)
         # The MRO is WhatEntity -> CoordinatorEntity -> ImageEntity -> Entity,
         # and CoordinatorEntity.__init__ does not call super().__init__(), so
         # ImageEntity's initialization would otherwise be skipped entirely.
@@ -51,6 +56,12 @@ class WindowsAlbumArt(WhatEntity, ImageEntity):
         # call, this becomes a duplicate initialization.
         ImageEntity.__init__(self, coordinator.hass)
         self._last_value = None
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        # The media player points entity_picture at this entity's
+        # /api/image_proxy URL; record the id once HA has assigned one.
+        self.coordinator.album_art_entity_id = self.entity_id
 
     @property
     def available(self):
@@ -72,6 +83,18 @@ class WindowsAlbumArt(WhatEntity, ImageEntity):
             if value is not None:
                 self._attr_image_last_updated = dt_util.utcnow()
         super()._handle_coordinator_update()
+
+    def _async_write_ha_state(self):
+        super()._async_write_ha_state()
+        # The media player mirrors this entity's tokenized entity_picture in
+        # its own state attributes. HA rotates image proxy tokens on a timer
+        # and art can disappear without touching the readings the media
+        # player gates its rewrites on, so neither reaches the player through
+        # changed_ids — nudge it on every state write instead of letting it
+        # serve a stale picture URL.
+        player = getattr(self.coordinator, "album_art_media_player", None)
+        if player is not None:
+            player.async_write_ha_state()
 
     async def async_image(self):
         """Return the latest album art as JPEG bytes."""

@@ -86,6 +86,18 @@ def test_image_entity_is_unavailable_without_art(album_art):
     assert asyncio.run(entity.async_image()) is None
 
 
+def test_entity_name_matches_the_sensor_naming_convention(album_art):
+    # sensor.py names sensor entities "<group> <name>" ("Media Artist", ...);
+    # the image entity must read the same way beside them.
+    module, _ = album_art
+    assert module.WindowsAlbumArt(coordinator_with()).name == "Media Album art"
+    coordinator = types.SimpleNamespace(
+        readings={"win_media_album_art": {"available": True, "value": "x",
+                                          "group": "Media", "name": "Album art"}},
+        hass=object())
+    assert module.WindowsAlbumArt(coordinator).name == "Media Album art"
+
+
 def test_image_entity_serves_decoded_jpeg(album_art):
     module, _ = album_art
     art = base64.b64encode(b"\xff\xd8\xff\xe0fixture-jpeg-bytes").decode()

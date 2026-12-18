@@ -1,5 +1,8 @@
 """Control Windows output volume and the current Windows media session."""
+import hashlib
+
 from homeassistant.components.media_player import MediaPlayerEntity, MediaPlayerEntityFeature as Feature, MediaPlayerState
+from homeassistant.const import STATE_UNAVAILABLE
 from .control_entity import WindowsControlEntity
 
 # Serialize actions within this platform; commands are never replayed.
@@ -14,6 +17,18 @@ async def async_setup_entry(hass, entry, async_add_entities):
 class WindowsMediaPlayer(WindowsControlEntity, MediaPlayerEntity):
     def __init__(self, coordinator):
         super().__init__(coordinator, "windows_media_control", "Windows media", "media")
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        # image.py pokes this entity whenever the album-art image state is
+        # written (new art, proxy-token rotation, art disappearing) so the
+        # mirrored entity_picture URL never goes stale.
+        self.coordinator.album_art_media_player = self
+
+    async def async_will_remove_from_hass(self):
+        if getattr(self.coordinator, "album_art_media_player", None) is self:
+            self.coordinator.album_art_media_player = None
+        await super().async_will_remove_from_hass()
 
     @property
     def values(self):
@@ -69,6 +84,27 @@ class WindowsMediaPlayer(WindowsControlEntity, MediaPlayerEntity):
     @property
     def media_position_updated_at(self):
         return getattr(self.coordinator, "media_updated_at", None)
+    @property
+    def entity_picture(self):
+        # The album-art image entity serves its JPEG at /api/image_proxy,
+        # which rejects unauthenticated requests. The media dialog puts
+        # entity_picture straight into an <img> tag — no auth header and no
+        # cache-busting — so the URL must (a) carry the image entity's
+        # current proxy token, which HA publishes as its access_token state
+        # attribute, and (b) change whenever the art does, or the browser
+        # keeps showing the previous track's cover. image.py pokes this
+        # entity on every image state write, keeping (a) fresh.
+        entity_id = getattr(self.coordinator, "album_art_entity_id", None)
+        state = self.hass.states.get(entity_id) if entity_id else None
+        if not state or state.state == STATE_UNAVAILABLE:
+            return None
+        token = state.attributes.get("access_token")
+        if not token:
+            return None
+        row = self.coordinator.readings.get("win_media_album_art") or {}
+        value = row.get("value") if row.get("available") else None
+        version = hashlib.sha256(value.encode()).hexdigest()[:12] if value else "none"
+        return f"/api/image_proxy/{entity_id}?token={token}&v={version}"
     @property
     def shuffle(self):
         return self.values.get("win_media_shuffle")

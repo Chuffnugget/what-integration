@@ -95,7 +95,7 @@ Assistant device exposes these controls:
   shuffle and repeat. Playback actions depend on the current Windows media
   session and what its app supports. Track titles, artists and album art retain
   their separate privacy setting. When titles are permitted, the current track's
-  album art also arrives as an **image** entity ("Album art"), served as a
+  album art also arrives as an **image** entity ("Media Album art"), served as a
   downscaled JPEG and never included in the controls payload.
 - **Power buttons**: sleep, hibernate, reboot, shutdown and lock.
 - **Power selectors**: installed power plans, plus plugged-in and battery power
