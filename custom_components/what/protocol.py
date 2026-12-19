@@ -1,13 +1,20 @@
 """Parse and validate frames from the PC before any of it reaches entities."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import math
 import json
 from datetime import datetime
+from io import BytesIO
 import re
+from struct import error as StructError
 from typing import Any
+
+from PIL import Image
+
 from .beacn_protocol import validate_beacn
+from .const import ALBUM_ART_ID
 from .displays_protocol import validate_displays
 from .dynamic_lighting import validate_lighting
 from .icue_protocol import validate_icue as _validate_icue
@@ -21,25 +28,50 @@ MAX_READING_ID = 512
 SOURCES = ("hwinfo", "windows", "icue", "nvidia", "coretemp", "beacn", "voicemeeter", "flux", "custom")
 KINDS = ("number", "text", "binary", "timestamp", "image")
 FLUX_OPERATIONS = ("brighter", "dimmer", "warmer", "cooler", "toggle_disable", "toggle_darkroom", "toggle_grayscale")
-# Base64 album art is the one reading value that may grow far beyond the
-# 255-character text cap; the PC downscales and re-encodes to stay under
-# 96 KiB. This cap keeps headroom over the producer's: the two constants
-# live in separate repos released independently, and a validator that is
-# exactly as strict as the producer turns any future producer bump into a
-# whole-frame rejection. Invalid image rows are dropped, never fatal (see
-# _valid_image_value).
+# Allow headroom over the Windows encoder's 96 KiB limit.
 MAX_IMAGE_BASE64 = 128 * 1024
+MAX_COVER_EDGE = 512
 
 
-def _valid_image_value(value):
-    """True when an image reading's value is a decodable Base64 string within the cap."""
+def decode_album_art(value) -> bytes | None:
+    """Decode and validate a JPEG within the Windows encoder's size bounds."""
     if not isinstance(value, str) or not value or len(value) > MAX_IMAGE_BASE64:
-        return False
+        return None
     try:
-        base64.b64decode(value, validate=True)
+        data = base64.b64decode(value, validate=True)
     except (ValueError, TypeError):
-        return False
-    return True
+        return None
+    if not data.startswith(b"\xff\xd8\xff") or not data.endswith(b"\xff\xd9"):
+        return None
+    try:
+        with Image.open(BytesIO(data), formats=["JPEG"]) as image:
+            if max(image.size) > MAX_COVER_EDGE:
+                return None
+            # Reading the header alone accepts broken scan data.
+            image.load()
+    except (Image.DecompressionBombError, OSError, ValueError, SyntaxError, StructError):
+        return None
+    return data
+
+
+class _AlbumArtReading(dict):
+    """Keep validated JPEG bytes off the wire, like StreamFrame's local hints."""
+
+    def __init__(self, row, previous=None):
+        super().__init__(row)
+        self.encoded = row.get("value")
+        if previous is not None and previous.encoded == self.encoded:
+            self.jpeg = previous.jpeg
+        else:
+            self.jpeg = decode_album_art(self.encoded)
+
+
+def album_art_bytes(row) -> bytes | None:
+    """Read previously checked bytes without invoking Pillow on HA's event loop."""
+    if (isinstance(row, _AlbumArtReading) and row.get("available") is True
+            and row.encoded == row.get("value")):
+        return row.jpeg
+    return None
 
 
 class ProtocolError(Exception):
@@ -206,6 +238,31 @@ def _validate_connections(rows: Any) -> list:
                 and row["scope"] in ("none", "local", "cloud", "hybrid")):
             accepted.append(row)
     return accepted
+
+
+def _validate_reading_metadata(row):
+    _text(row, "name")
+    # HWiNFO can supply an empty group or unit for an otherwise valid reading.
+    for field in ("group", "unit"):
+        if not isinstance(row.get(field), str) or len(row[field]) > 512:
+            raise ProtocolError(f"Invalid sensor {field}")
+    if type(row.get("type")) is not int:
+        raise ProtocolError("Invalid reading type")
+    if type(row.get("available")) is not bool:
+        raise ProtocolError("Invalid reading availability")
+    if row["kind"] != "number" and (row["unit"] or row.get("state_class")):
+        raise ProtocolError("Non-numeric reading has numeric metadata")
+
+
+def _valid_art_metadata(row):
+    if (row.get("id") != ALBUM_ART_ID or row.get("source") != "windows"
+            or row.get("kind") != "image" or row.get("state_class", "") != ""):
+        return False
+    try:
+        _validate_reading_metadata(row)
+    except ProtocolError:
+        return False
+    return bool(row["name"].strip())
 
 
 def validate_message(data: Any, kind: str, device_id: str | None = None) -> dict:
@@ -379,7 +436,7 @@ def validate_message(data: Any, kind: str, device_id: str | None = None) -> dict
             # whole frame. The PC excludes the same id in controlState()
             # (ControllerCommands.cpp, isMediaControlId) — keep both in sync.
             key: value for key, value in values.items()
-            if isinstance(key, str) and len(key) <= 64 and key != "win_media_album_art"
+            if isinstance(key, str) and len(key) <= 64 and key != ALBUM_ART_ID
             and (key.startswith("win_media_") or key in {"win_audio_volume", "win_audio_muted"})
         }
         for key, value in values.items():
@@ -466,6 +523,21 @@ def validate_message(data: Any, kind: str, device_id: str | None = None) -> dict
         # Even an unsupported reading replaces its previous ID in a delta.
         # Check identity and metadata shape before ignoring future formats.
         source, kind, state_class = row.get("source"), row.get("kind"), row.get("state_class", "")
+        if kind == "image" or identity == ALBUM_ART_ID:
+            # Reserve the large payload for this one Windows reading. A skipped
+            # delta clears its previous value without disturbing other sensors.
+            if not _valid_art_metadata(row):
+                continue
+            value = row.get("value")
+            if row["available"]:
+                if not isinstance(row, _AlbumArtReading) or row.encoded != value:
+                    row = _AlbumArtReading(row)
+                if row.jpeg is None:
+                    continue
+            elif value is not None:
+                continue
+            supported.append(row)
+            continue
         if (source not in SOURCES or kind not in KINDS
                 or state_class not in ("", "measurement", "total", "total_increasing")):
             if (not isinstance(source, str) or not source or not isinstance(kind, str)
@@ -473,24 +545,7 @@ def validate_message(data: Any, kind: str, device_id: str | None = None) -> dict
                 raise ProtocolError("Invalid sensor metadata")
             continue
         supported.append(row)
-        _text(row, "name")
-        # HWiNFO can supply an empty group or unit for an otherwise valid reading.
-        for field in ("group", "unit"):
-            if not isinstance(row.get(field), str) or len(row[field]) > 512:
-                raise ProtocolError(f"Invalid sensor {field}")
-        if type(row.get("type")) is not int:
-            raise ProtocolError("Invalid reading type")
-        if type(row.get("available")) is not bool:
-            raise ProtocolError("Invalid reading availability")
-        # Album art is cosmetic: an image row that is available but carries an
-        # invalid or oversized Base64 value is dropped, never fatal — one bad
-        # field must not take every sensor on the PC down with it.
-        if (kind == "image" and row["available"]
-                and not _valid_image_value(row.get("value"))):
-            supported.pop()
-            continue
-        if kind != "number" and (row["unit"] or row.get("state_class")):
-            raise ProtocolError("Non-numeric reading has numeric metadata")
+        _validate_reading_metadata(row)
         value = row.get("value")
         if value is None:
             if row["available"]:
@@ -538,6 +593,30 @@ class StreamState:
         if flux_deltas:
             self.cached_keys += ("flux",)
         self.metadata = {}
+        self._cover: _AlbumArtReading | None = None
+
+    async def async_accept(self, data, device_id, deltas=False):
+        """Decode new covers off the event loop. Keep stream mutations on it."""
+        rows = data.get("sensors") if isinstance(data, dict) else None
+        cover = None
+        if isinstance(rows, list) and len(rows) <= MAX_SENSORS:
+            for index, row in enumerate(rows):
+                if not isinstance(row, dict) or row.get("id") != ALBUM_ART_ID:
+                    continue
+                value = row.get("value")
+                if (_valid_art_metadata(row) and row["available"] and isinstance(value, str)
+                        and 0 < len(value) <= MAX_IMAGE_BASE64):
+                    if self._cover is not None and self._cover.encoded == value:
+                        cover = _AlbumArtReading(row, self._cover)
+                    else:
+                        cover = await asyncio.to_thread(_AlbumArtReading, row)
+                    rows[index] = cover
+                break
+        result = self.accept(data, device_id, deltas)
+        if deltas:
+            cover = self.rows.get(ALBUM_ART_ID)
+        self._cover = cover if album_art_bytes(cover) else None
+        return result
 
     def accept(self, data, device_id, deltas=False):
         if not deltas:

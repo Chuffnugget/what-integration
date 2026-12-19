@@ -1,28 +1,16 @@
-"""Album art reaches the media player as a loadable, fresh entity_picture.
-
-Regression: /api/image_proxy rejects unauthenticated requests and the
-frontend media dialog renders entity_picture in a plain <img> tag without
-an auth header or cache-busting. The media player must therefore:
-
-* build a tokenized proxy URL (the image entity publishes its current
-  access_token as a state attribute) — the bare path 403s and blanks the
-  cover;
-* change the URL whenever the art changes (&v= digest) — a stable URL
-  would keep showing the previous track's cover from the browser cache;
-* refresh on image-entity state writes the media player would never see
-  through changed_ids (HA's 5-minute proxy-token rotation timer, art
-  disappearing) — image.py pokes it for exactly that.
-"""
+"""Exercise the actual image proxy, coordinator updates and media player."""
 import asyncio
 import base64
 import copy
 import hashlib
+import io
 import shutil
 import sys
 from pathlib import Path
 from types import MappingProxyType
 from unittest.mock import AsyncMock, patch
 
+import aiohttp
 import pytest
 
 pytest.importorskip("homeassistant")
@@ -34,8 +22,18 @@ from homeassistant.config_entries import ConfigEntry, ConfigEntries, ConfigEntry
 from homeassistant.setup import async_setup_component
 from homeassistant.helpers import device_registry as dr, entity_registry as er, frame as ha_frame
 
-JPEG = base64.b64encode(b"\xff\xd8\xff\xe0" + b"x" * 300 + b"\xff\xd9").decode()
-JPEG2 = base64.b64encode(b"\xff\xd8\xff\xe0" + b"y" * 400 + b"\xff\xd9").decode()
+from homeassistant.helpers.update_coordinator import UpdateFailed
+from PIL import Image
+
+
+def _cover(colour):
+    buffer = io.BytesIO()
+    Image.new("RGB", (16, 16), colour).save(buffer, "JPEG")
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+JPEG = _cover("red")
+JPEG2 = _cover("blue")
 V1 = hashlib.sha256(JPEG.encode()).hexdigest()[:12]
 V2 = hashlib.sha256(JPEG2.encode()).hexdigest()[:12]
 ART_ID = "win_media_album_art"
@@ -44,7 +42,7 @@ ART_ID = "win_media_album_art"
 def _art_row(available=True, value=JPEG):
     return {
         "id": ART_ID, "source": "windows", "group": "Media", "name": "Album art",
-        "kind": "image", "available": available, "value": value,
+        "kind": "image", "unit": "", "type": 0, "available": available, "value": value,
     }
 
 
@@ -56,7 +54,10 @@ def _media_player_state(hass):
 
 
 @pytest.mark.asyncio
-async def test_media_player_entity_picture_tracks_the_album_art(tmp_path, unused_tcp_port):
+@pytest.mark.parametrize("initial_cover", [True, False], ids=["first-frame", "later-cover"])
+async def test_media_player_entity_picture_tracks_the_album_art(
+    tmp_path, unused_tcp_port, initial_cover
+):
     root = Path(__file__).resolve().parents[2]
     shutil.copytree(root / "custom_components", tmp_path / "custom_components",
                     ignore=shutil.ignore_patterns("__pycache__"))
@@ -75,24 +76,32 @@ async def test_media_player_entity_picture_tracks_the_album_art(tmp_path, unused
         options={"remote_enabled": False}, source="user",
         discovery_keys=MappingProxyType({}), subentries_data=[])
     sys.path.insert(0, str(root / "tests"))
-    from test_protocol import SNAPSHOT, APP
+    from test_protocol import SNAPSHOT, APP, MARKERS_ONLY
 
     frame = copy.deepcopy(SNAPSHOT | {"device_id": "art-pc", "app": APP})
     frame["sensors"].append(_art_row())
-    controls = frame.setdefault("controls", {})
-    controls.setdefault("values", {}).update(
-        {"win_media_state": "Playing", "win_media_title": "Victory Lap"})
-    # WindowsControlEntity.available requires the PC's "media" permission.
-    controls.setdefault("permissions", {})["media"] = True
+    frame["controls"] = {
+        "version": 1, "permissions": {"media": True}, "power": {},
+        "values": {"win_media_state": "Playing", "win_media_title": "Victory Lap"},
+    }
     hello = {"device_id": "art-pc", "name": "Art PC", "app_version": "0.0.1-beta.16"}
     integration = await loader.async_get_integration(hass, "what")
     await integration.async_get_component()
     from custom_components.what.api import WhatClient
+    from custom_components.what.protocol import StreamState
+
+    stream = StreamState()
+
+    async def incoming(payload):
+        return await stream.async_accept(copy.deepcopy(payload), "art-pc")
 
     async def connect(client):
         client.commands = True
         client.ws = AsyncMock(closed=False)
-        return dict(hello), copy.deepcopy(frame)
+        initial = copy.deepcopy(frame)
+        if not initial_cover:
+            initial["sensors"][-1] = _art_row(False, None)
+        return dict(hello), await incoming(initial)
 
     async def receive(client):
         await asyncio.Event().wait()
@@ -108,16 +117,16 @@ async def test_media_player_entity_picture_tracks_the_album_art(tmp_path, unused
             await hass.async_block_till_done()
             assert entry.state is ConfigEntryState.LOADED
             coordinator = entry.runtime_data
-            # Keep the coordinator healthy and force state rewrites, the way
-            # the live stream does (the mocked receive_snapshot never yields).
-            coordinator._accept(copy.deepcopy(frame))
-            await hass.async_block_till_done()
-
-            # --- 1. The picture URL is tokenized and carries the art digest.
+            if not initial_cover:
+                assert coordinator.album_art_entity_id is None
+                assert not hass.states.async_all("image")
+                coordinator._accept(await incoming(frame))
+                await hass.async_block_till_done()
+            # No second push should be required to display the first cover.
             art_entity_id = coordinator.album_art_entity_id
             assert art_entity_id is not None
             art_state = hass.states.get(art_entity_id)
-            assert art_state is not None
+            assert art_state.state not in {"unknown", "unavailable"}
             token = art_state.attributes.get("access_token")
             assert token
             player = _media_player_state(hass)
@@ -126,21 +135,52 @@ async def test_media_player_entity_picture_tracks_the_album_art(tmp_path, unused
                 f"/api/image_proxy/{art_entity_id}?token={token}&v={V1}"
             )
 
-            # --- 2. A new track produces a new URL, so the <img> refetches.
+            async def fetch_art(expected):
+                url = _media_player_state(hass).attributes["entity_picture"]
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(f"http://127.0.0.1:{unused_tcp_port}{url}") as response:
+                        assert response.status == 200
+                        assert response.content_type == "image/jpeg"
+                        assert await response.read() == base64.b64decode(expected)
+
+            await fetch_art(JPEG)
+            # last_reported changes on every state write, even if values match.
+            previous = (art_state.last_reported, player.last_reported)
+            unrelated = copy.deepcopy(frame)
+            unrelated["sensors"][0]["value"] = 72
+            coordinator._accept(await incoming(unrelated))
+            await hass.async_block_till_done()
+            assert previous == (hass.states.get(art_entity_id).last_reported,
+                                _media_player_state(hass).last_reported)
+
+            # A broken picture clears the player, but other sensors keep updating.
+            for sample, error in enumerate(({"value": MARKERS_ONLY}, {"group": None}), 73):
+                bad = copy.deepcopy(frame)
+                bad["sensors"][0]["value"] = sample
+                bad["sensors"][-1].update(error)
+                coordinator._accept(await incoming(bad))
+                await hass.async_block_till_done()
+                assert coordinator.readings["1_0_1"]["value"] == sample
+                assert hass.states.get(art_entity_id).state == "unavailable"
+                assert _media_player_state(hass).attributes.get("entity_picture") is None
+                coordinator._accept(await incoming(frame))
+                await hass.async_block_till_done()
+                await fetch_art(JPEG)
+
+            # Same artist and track, different cover.
             changed = copy.deepcopy(frame)
             for row in changed["sensors"]:
                 if row["id"] == ART_ID:
                     row["value"] = JPEG2
-            changed["controls"]["values"]["win_media_title"] = "Second Track"
-            coordinator._accept(changed)
+            coordinator._accept(await incoming(changed))
             await hass.async_block_till_done()
             assert _media_player_state(hass).attributes.get("entity_picture") == (
                 f"/api/image_proxy/{art_entity_id}?token={token}&v={V2}"
             )
 
-            # --- 3. HA rotates image proxy tokens on a timer and rewrites
-            # image state without touching readings; the poke must carry the
-            # new token into the media player's attributes.
+            await fetch_art(JPEG2)
+
+            # HA rotates proxy tokens without sending a coordinator update.
             art_entity = next(
                 e for e in hass.data[DATA_COMPONENT].entities
                 if e.entity_id == art_entity_id
@@ -156,16 +196,45 @@ async def test_media_player_entity_picture_tracks_the_album_art(tmp_path, unused
                 f"/api/image_proxy/{art_entity_id}?token={rotated}&v={V2}"
             )
 
-            # --- 4. When the PC stops sending art, the image entity goes
-            # unavailable and the media player drops the picture.
+            await fetch_art(JPEG2)
+
+            # The coordinator keeps its last readings during an outage. The
+            # old URL must no longer yield the cached image.
+            coordinator.async_set_update_error(UpdateFailed("Test disconnect"))
+            await hass.async_block_till_done()
+            assert hass.states.get(art_entity_id).state == "unavailable"
+            assert _media_player_state(hass).attributes.get("entity_picture") is None
+            assert await art_entity.async_image() is None
+            coordinator._accept(await incoming(changed))
+            await hass.async_block_till_done()
+            await fetch_art(JPEG2)
+
+            # An active media session can lose its artwork.
             stopped = copy.deepcopy(frame)
             for row in stopped["sensors"]:
                 if row["id"] == ART_ID:
                     row["available"] = False
                     row["value"] = None
-            coordinator._accept(stopped)
+            coordinator._accept(await incoming(stopped))
             await hass.async_block_till_done()
             assert hass.states.get(art_entity_id).state == "unavailable"
             assert _media_player_state(hass).attributes.get("entity_picture") is None
+            assert await art_entity.async_image() is None
+            coordinator._accept(await incoming(frame))
+            await hass.async_block_till_done()
+            await fetch_art(JPEG)
+
+            renamed = "image.renamed_cover"
+            er.async_get(hass).async_update_entity(art_entity_id, new_entity_id=renamed)
+            await hass.async_block_till_done()
+            assert coordinator.album_art_entity_id == renamed
+            assert coordinator._entity_ids([ART_ID]) == [renamed]
+            assert f"/{renamed}?" in _media_player_state(hass).attributes["entity_picture"]
+            await fetch_art(JPEG)
+
+            coordinator._accept(await incoming(frame | {"sensors": frame["sensors"][:-1]}))
+            await hass.async_block_till_done()
+            assert _media_player_state(hass).attributes.get("entity_picture") is None
+            assert await art_entity.async_image() is None
     finally:
         await hass.async_stop()

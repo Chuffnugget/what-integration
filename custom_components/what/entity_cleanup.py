@@ -1,5 +1,6 @@
 """Work out which entities of a PC are no longer shared and can be removed."""
 import time
+from .const import ALBUM_ART_ID
 from .device_groups import DIAGNOSTICS
 
 def selection_is_fresh(coordinator):
@@ -42,6 +43,8 @@ def cleanup_filter(coordinator):
         key = entity.unique_id[len(prefix):]
         if entity.domain in {"sensor", "binary_sensor"}:
             return key not in protected and not key.startswith("installation_connection_")
+        if entity.domain == "image":
+            return key == ALBUM_ART_ID and key not in protected
         if entity.domain in {"number", "switch"}:
             return key in retired
         return entity.domain == "button" and key == "entity_cleanup_remove"

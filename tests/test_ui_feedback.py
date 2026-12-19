@@ -123,22 +123,23 @@ def test_registry_count_is_bound_to_the_paired_entry_after_reconnect(modules):
     asyncio.run(run())
 
 
-def test_lookup_uses_current_registry_names_and_only_this_pc(modules, monkeypatch):
+@pytest.mark.parametrize("domain,key", [("sensor", "1_0_1"), ("image", "win_media_album_art")])
+def test_lookup_uses_current_registry_names_and_only_this_pc(modules, monkeypatch, domain, key):
     _, module = modules
     async def run():
         coordinator, _ = make_coordinator(module)
-        own = coordinator.entry.unique_id + "_1_0_1"
-        names = {("sensor", "what", own): "sensor.my_temperature"}
+        own = (domain, "what", f"{coordinator.entry.unique_id}_{key}")
+        names = {own: f"{domain}.original"}
         registry = SimpleNamespace(
             async_get_entity_id=lambda domain, platform, unique: names.get((domain, platform, unique)),
             async_get=lambda entity_id: SimpleNamespace(config_entry_id=coordinator.entry.entry_id),
         )
         monkeypatch.setitem(sys.modules, "homeassistant.helpers.entity_registry",
                             SimpleNamespace(async_get=lambda hass: registry))
-        assert coordinator.client.entity_resolver(["1_0_1"]) == ["sensor.my_temperature"]
-        names[("sensor", "what", own)] = "sensor.new_name"
-        assert coordinator._new_client().entity_resolver(["1_0_1"]) == ["sensor.new_name"]
-        assert coordinator._entity_ids(["another_pc_1_0_1"]) == []
+        assert coordinator.client.entity_resolver([key]) == [f"{domain}.original"]
+        names[own] = f"{domain}.new_name"
+        assert coordinator._new_client().entity_resolver([key]) == [f"{domain}.new_name"]
+        assert coordinator._entity_ids([f"another_pc_{key}"]) == []
         registry.async_get = lambda entity_id: SimpleNamespace(config_entry_id="other-entry")
-        assert coordinator._entity_ids(["1_0_1"]) == []
+        assert coordinator._entity_ids([key]) == []
     asyncio.run(run())

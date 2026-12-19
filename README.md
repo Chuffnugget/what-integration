@@ -290,7 +290,9 @@ custom settings, but recorder history is not erased. See
 
 ## Validation and releases
 
-The fast tests run with `python -m pytest -q tests --ignore=tests/ha_runtime`.
+For the fast tests, install dependencies with
+`python -m pip install pytest aiohttp voluptuous PyYAML Pillow`, then run
+`python -m pytest -q tests --ignore=tests/ha_runtime`.
 For real entity registration, reconnect metadata, reload and unload checks, use
 a separate Linux environment with Python 3.14, `homeassistant==2026.9.0`,
 `pytest` and `pytest-asyncio`. Run `python scripts/install_ha_test_dependencies.py`

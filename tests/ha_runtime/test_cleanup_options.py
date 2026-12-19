@@ -120,6 +120,24 @@ async def test_upgraded_entry_can_review_only_the_retired_button(cleanup):
     assert not cleanup.get(old) and cleanup.get(current) and cleanup.get(other)
 
 
+async def test_cleanup_rechecks_album_art_sharing_before_removal(cleanup):
+    key = "win_media_album_art"
+    art = cleanup.add(key, domain="image")
+    other = cleanup.add("another_image", domain="image")
+    review = await _preview(cleanup)
+    assert review["description_placeholders"]["entities"] == art
+    form, token = await _confirm_form(cleanup, review)
+    cleanup.coordinator._accept({"sensors": [], "selected_sensor_ids": ["keep", key]})
+    result = await cleanup.flows.async_configure(form["flow_id"], {"approval": token})
+    assert result["description_placeholders"]["count"] == "0"
+    assert cleanup.get(art) and cleanup.get(other)
+    cleanup.coordinator._accept({"sensors": [], "selected_sensor_ids": ["keep"]})
+    form, token = await _confirm_form(cleanup, await _preview(cleanup))
+    result = await cleanup.flows.async_configure(form["flow_id"], {"approval": token})
+    assert result["description_placeholders"]["count"] == "1"
+    assert not cleanup.get(art) and cleanup.get(other)
+
+
 async def test_disabled_entities_require_a_separate_review(cleanup):
     disabled = cleanup.add("disabled", disabled=True)
     assert (await _preview(cleanup))["reason"] == "cleanup_empty"

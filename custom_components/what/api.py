@@ -202,7 +202,7 @@ class WhatClient:
                 if future is not None and not future.done():
                     future.set_result(message)
                 continue
-            data = self.stream.accept(message, self.device_id, self.deltas)
+            data = await self.stream.async_accept(message, self.device_id, self.deltas)
             if self.command_clock is not None and "session_ms" in data:
                 # Use a fresh PC sample, rather than accumulating the frequency
                 # difference between two monotonic clocks for the whole session.

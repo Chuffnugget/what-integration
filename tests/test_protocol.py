@@ -1,12 +1,16 @@
 """Run with pytest; no Home Assistant installation needed for protocol tests."""
 import asyncio
+import base64
 import copy
 import importlib.util
+from io import BytesIO
 from pathlib import Path
 import sys
+import threading
 import types
 
 import pytest
+from PIL import Image
 
 PACKAGE = Path(__file__).resolve().parents[1] / 'custom_components/what'
 if 'what_under_test' not in sys.modules:
@@ -189,8 +193,7 @@ def test_fingerprints():
 
 @pytest.mark.parametrize(
     "kind,value",
-    [("text", "Windows 11"), ("text", ""), ("binary", False), ("binary", True), ("timestamp", "2026-09-07T10:20:30Z"),
-     ("image", "/9j/4A==")],
+    [("text", "Windows 11"), ("text", ""), ("binary", False), ("binary", True), ("timestamp", "2026-09-07T10:20:30Z")],
 )
 def test_typed_windows_readings_survive_hwinfo_failure(kind, value):
     data = copy.deepcopy(SNAPSHOT)
@@ -214,22 +217,125 @@ def test_invalid_typed_readings(changes):
         validate_message(data, "snapshot")
 
 
-@pytest.mark.parametrize("value", ["not base64!", "A", "", 123, "A" * (128 * 1024 + 4)])
-def test_invalid_image_readings_are_dropped_not_fatal(value):
-    # A malformed or oversized image value costs only its own row: album art
-    # is cosmetic and must never reject the whole frame (that would take every
-    # sensor on the PC unavailable).
-    data = copy.deepcopy(SNAPSHOT)
-    data["sensors"][0].update(kind="image", value=value, unit="", state_class="")
-    assert validate_message(data, "snapshot")["sensors"] == []
+# One-pixel greyscale JPEG.
+COVER = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHB"
+    "wgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAA"
+    "AAAAAAAAAP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP//Z"
+)
+
+
+def album_row(**overrides):
+    return SNAPSHOT["sensors"][0] | {
+        "id": "win_media_album_art", "source": "windows", "kind": "image",
+        "unit": "", "state_class": "", "value": COVER,
+    } | overrides
+
+
+MARKERS_ONLY = base64.b64encode(bytes.fromhex("ffd8ffdaffd9")).decode()
+
+
+@pytest.mark.parametrize("changes", [
+    {"value": v} for v in ("not base64!", "A", "", None, 123, "AAAA", COVER[:-4],
+                           MARKERS_ONLY, "A" * (128 * 1024 + 4))
+] + [{"kind": "text"}, {"source": "custom"}, {"unit": "K"}, {"available": False},
+     {"name": ""}, {"name": "  "}, {"name": "x" * 513}, {"group": None}, {"group": "x" * 513},
+     {"type": "0"}, {"type": True}, {"state_class": "measurement"}])
+def test_bad_art_clears_previous_cover_but_keeps_other_readings(changes):
+    from what_under_test.protocol import StreamState
+
+    snapshot = copy.deepcopy(SNAPSHOT)
+    snapshot["sensors"].append(album_row(**changes))
+    assert validate_message(snapshot, "snapshot")["sensors"] == SNAPSHOT["sensors"]
+
+    stream = StreamState()
+    first = copy.deepcopy(SNAPSHOT) | {"sequence": 1}
+    first["sensors"].append(album_row())
+    assert stream.accept(first, "pc-1", True).readings["win_media_album_art"]["value"] == COVER
+    next_frame = copy.deepcopy(SNAPSHOT) | {
+        "type": "delta", "sequence": 2, "base_sequence": 1, "removed": [],
+    }
+    next_frame["sensors"][0]["value"] = 42
+    next_frame["sensors"].append(album_row(**changes))
+    result = stream.accept(next_frame, "pc-1", True)
+    assert list(result.readings) == ["1_0_1"]
+    assert result.readings["1_0_1"]["value"] == 42
+    assert "win_media_album_art" in result.changed_ids
+    recovery = copy.deepcopy(SNAPSHOT) | {
+        "type": "delta", "sequence": 3, "base_sequence": 2, "removed": [], "sensors": [album_row()]}
+    restored = stream.accept(recovery, "pc-1", True)
+    assert restored.readings["win_media_album_art"]["value"] == COVER
+    assert restored.readings["1_0_1"]["value"] == 42
+
+
+def test_cover_must_decode_within_the_encoder_dimensions():
+    from what_under_test.protocol import decode_album_art
+
+    for size, fmt, valid in [((512, 512), "JPEG", True), ((513, 1), "JPEG", False),
+                             ((1, 513), "JPEG", False), ((8, 8), "PNG", False)]:
+        buffer = BytesIO()
+        Image.new("RGB", size).save(buffer, format=fmt)
+        raw = buffer.getvalue()
+        assert decode_album_art(base64.b64encode(raw).decode()) == (raw if valid else None)
+    assert decode_album_art(MARKERS_ONLY) is None
+
+
+@pytest.mark.parametrize("deltas", [False, True])
+def test_cover_checked_off_loop_once_and_discarded_on_removal(monkeypatch, deltas):
+    from what_under_test import protocol
+
+    calls = []
+    original = protocol.decode_album_art
+
+    def checked(value):
+        calls.append(threading.get_ident())
+        return original(value)
+
+    monkeypatch.setattr(protocol, "decode_album_art", checked)
+
+    async def exercise():
+        stream = protocol.StreamState()
+        for sequence, row in enumerate([album_row(), album_row(), album_row(group=None),
+                                        album_row(), None, album_row(value=MARKERS_ONLY),
+                                        album_row()], 1):
+            frame = copy.deepcopy(SNAPSHOT) | {"sequence": sequence}
+            if row:
+                frame["sensors"].append(row)
+            if sequence > 1 and deltas:
+                frame.update(type="delta", base_sequence=sequence - 1,
+                             removed=[] if row else ["win_media_album_art"])
+            result = await stream.async_accept(frame, "pc-1", deltas)
+            assert result["sensors"][0]["id"] == "1_0_1"
+            if sequence in (3, 5, 6):
+                assert len(result["sensors"]) == 1
+                assert stream._cover is None
+            else:
+                assert protocol.album_art_bytes(result["sensors"][-1]) == base64.b64decode(COVER)
+
+    asyncio.run(exercise())
+    assert len(calls) == 4
+    assert threading.get_ident() not in calls
+
+
+def test_duplicate_art_ids_and_invalid_ordinary_readings_still_reject_the_frame():
+    for rows in ([album_row(), album_row(name="")], [SNAPSHOT["sensors"][0] | {"group": None}]):
+        with pytest.raises(ProtocolError):
+            validate_message(SNAPSHOT | {"sensors": rows}, "snapshot")
+
+
+def test_only_windows_album_art_can_use_image_kind():
+    data = SNAPSHOT | {"sensors": [album_row(id="another"), album_row(available=False, value=None)]}
+    assert validate_message(data, "snapshot")["sensors"] == [album_row(available=False, value=None)]
 
 
 def test_image_values_above_the_producer_cap_are_accepted():
-    # The validator keeps headroom over the PC's 96 KiB producer cap so a
-    # version skew between the two repos cannot reject whole frames.
-    data = copy.deepcopy(SNAPSHOT)
-    data["sensors"][0].update(kind="image", value="A" * (100 * 1024), unit="", state_class="")
-    assert len(validate_message(data, "snapshot")["sensors"]) == 1
+    # Two JPEG comment segments keep the fixture valid while testing headroom.
+    image = base64.b64decode(COVER)
+    comment = b"\xff\xfe" + (38402).to_bytes(2, "big") + b"x" * 38400
+    large = base64.b64encode(image[:2] + comment * 2 + image[2:]).decode()
+    assert 96 * 1024 < len(large) < 128 * 1024
+    data = SNAPSHOT | {"sensors": [album_row(value=large)], "healthy": False}
+    assert validate_message(data, "snapshot")["sensors"] == [album_row(value=large)]
 
 
 @pytest.mark.parametrize("changes", [{"source": "invented"}, {"kind": "gauge"}, {"state_class": "future_class"}])

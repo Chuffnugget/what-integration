@@ -104,8 +104,10 @@ and optional `state_class` (empty/measurement/total/total_increasing).
 Reading IDs must be 1 to 512 characters in snapshots, selected IDs and delta removals.
 Numbers must be finite; binary values are JSON booleans; text strings are at most 255
 characters. Timestamps are ISO 8601 with a timezone. Image values are Base64 JPEG:
-the PC producer caps them at 96 KiB, while this integration accepts up to 128 KiB and
-silently drops a malformed or oversized image row instead of rejecting the frame. The
+the PC caps the Base64 string at 96 KiB and the integration accepts up to 128 KiB.
+Both sides limit each edge to 512 pixels. The integration decodes each new cover
+off the event loop. Bad image data or metadata clears the previous cover and
+leaves other readings intact. Missing or duplicate IDs still reject the frame. The
 only image reading is `win_media_album_art`, gated by the media-title privacy option
 and never mirrored into `controls.values`. Unavailable values MUST be
 null. Non-numeric readings have empty units/state classes. Additional UI metadata

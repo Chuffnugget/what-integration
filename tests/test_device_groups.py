@@ -86,6 +86,19 @@ def test_cleanup_preserves_selected_diagnostics_controls_and_other_pcs():
     rows += [entity("connection", "binary_sensor"), entity("old_binary", "binary_sensor"), entity("other", entry="other"), entity("other", platform="other"), entity("led", "light"), entity("mute", "switch")]
     assert set(cleanup_candidates(c, rows)) == {"sensor.old", "binary_sensor.old_binary"}
 
+def test_cleanup_only_offers_unshared_album_art_for_this_pc():
+    c = coordinator()
+    key = "win_media_album_art"
+    rows = [entity(key, "image"), entity("other", "image"),
+            entity(key, "image", entry="other"), entity(key, "image", platform="other")]
+    assert cleanup_candidates(c, rows) == [f"image.{key}"]
+    c.readings = {key: {"kind": "image", "available": False, "value": None}}
+    assert cleanup_candidates(c, rows) == []
+    c.readings = {}
+    c.data["selected_sensor_ids"].append(key)
+    assert cleanup_candidates(c, rows) == []
+
+
 def test_cleanup_does_not_copy_the_selected_set_per_entity(monkeypatch):
     from what_under_test import entity_cleanup
 
@@ -116,7 +129,7 @@ def test_cleanup_refuses_incomplete_or_stale_selection(state):
     if state == "cloud":
         c.data = {}
     with pytest.raises(ValueError):
-        cleanup_candidates(c, [entity("old")])
+        cleanup_candidates(c, [entity("old"), entity("win_media_album_art", "image")])
 
 @pytest.mark.parametrize("value", [None, {}, ["same", "same"], [""], [1], ["x" * 513]])
 def test_bad_selection_catalogue(value):

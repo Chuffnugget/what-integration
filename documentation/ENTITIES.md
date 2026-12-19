@@ -93,10 +93,13 @@ Assistant device exposes these controls:
 
 - **Windows media**: output volume/mute, play/pause/stop, previous/next, seek,
   shuffle and repeat. Playback actions depend on the current Windows media
-  session and what its app supports. Track titles, artists and album art retain
-  their separate privacy setting. When titles are permitted, the current track's
-  album art also arrives as an **image** entity ("Media Album art"), served as a
-  downscaled JPEG and never included in the controls payload.
+  session and what its app supports. To share covers, enable **Include Track
+  Title and Artist** under **Modules → Windows → Media**, then select **Album
+  art** in **Sensors** for the intended Local or Cloud connection. The first
+  cover creates the **Media Album art** image entity. You can use it without
+  enabling playback control. With playback control enabled, the Windows media
+  player also shows the cover. The picture clears when the PC disconnects,
+  sharing stops or the current session has no artwork.
 - **Power buttons**: sleep, hibernate, reboot, shutdown and lock.
 - **Power selectors**: installed power plans, plus plugged-in and battery power
   modes when the Windows API supports them.

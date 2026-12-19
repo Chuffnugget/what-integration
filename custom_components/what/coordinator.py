@@ -75,15 +75,9 @@ class WhatCoordinator(DataUpdateCoordinator[dict]):
         self.beacn_topology = frozenset()
         self.icue_index = IcueIndex()
         self.media_updated_at = None
-        # Set by the album-art image entity once HA assigns it (image.py);
-        # the media player mirrors that entity's tokenized /api/image_proxy
-        # URL into its own entity_picture attribute.
+        # The image entity supplies this PC's current proxy URL to the media player.
         self.album_art_entity_id: str | None = None
-        # Set by the Windows media player while it is added (media_player.py).
-        # The image entity pokes it on every state write: token rotation and
-        # art disappearance never go through changed_ids, so without the poke
-        # the media player would keep serving a stale picture URL.
-        self.album_art_media_player = None
+        self.album_art_picture: str | None = None
         self.last_snapshot_received = None
         # None until the first frame sets a baseline; see _accept_notification_events.
         self._notification_events: dict[str, float] | None = None
@@ -506,7 +500,7 @@ class WhatCoordinator(DataUpdateCoordinator[dict]):
         for key in keys:
             unique_id = f"{self.entry.unique_id}_{key}"
             for domain in ("sensor", "binary_sensor", "number", "select", "switch",
-                           "button", "light", "text", "media_player", "update"):
+                           "button", "light", "text", "media_player", "image", "update"):
                 entity_id = registry.async_get_entity_id(domain, DOMAIN, unique_id)
                 if entity_id:
                     entity = registry.async_get(entity_id)
