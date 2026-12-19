@@ -189,7 +189,8 @@ def test_fingerprints():
 
 @pytest.mark.parametrize(
     "kind,value",
-    [("text", "Windows 11"), ("text", ""), ("binary", False), ("binary", True), ("timestamp", "2026-09-07T10:20:30Z")],
+    [("text", "Windows 11"), ("text", ""), ("binary", False), ("binary", True), ("timestamp", "2026-09-07T10:20:30Z"),
+     ("image", "/9j/4A==")],
 )
 def test_typed_windows_readings_survive_hwinfo_failure(kind, value):
     data = copy.deepcopy(SNAPSHOT)
@@ -211,6 +212,24 @@ def test_invalid_typed_readings(changes):
     data["sensors"][0].update(changes)
     with pytest.raises(ProtocolError):
         validate_message(data, "snapshot")
+
+
+@pytest.mark.parametrize("value", ["not base64!", "A", "", 123, "A" * (128 * 1024 + 4)])
+def test_invalid_image_readings_are_dropped_not_fatal(value):
+    # A malformed or oversized image value costs only its own row: album art
+    # is cosmetic and must never reject the whole frame (that would take every
+    # sensor on the PC unavailable).
+    data = copy.deepcopy(SNAPSHOT)
+    data["sensors"][0].update(kind="image", value=value, unit="", state_class="")
+    assert validate_message(data, "snapshot")["sensors"] == []
+
+
+def test_image_values_above_the_producer_cap_are_accepted():
+    # The validator keeps headroom over the PC's 96 KiB producer cap so a
+    # version skew between the two repos cannot reject whole frames.
+    data = copy.deepcopy(SNAPSHOT)
+    data["sensors"][0].update(kind="image", value="A" * (100 * 1024), unit="", state_class="")
+    assert len(validate_message(data, "snapshot")["sensors"]) == 1
 
 
 @pytest.mark.parametrize("changes", [{"source": "invented"}, {"kind": "gauge"}, {"state_class": "future_class"}])
@@ -447,6 +466,19 @@ def test_control_state_from_newer_apps():
     assert set(controls["permissions"]) == {"media", "power", "power_plan", "urls", "monitor"}
     assert controls["values"] == {"win_audio_volume": 40}
     assert controls["power"]["modes"] == {"ac": "Balanced"}
+
+
+def test_album_art_is_never_a_control_value():
+    # A buggy PC that mirrors the Base64 reading into controls.values must not
+    # invalidate the whole frame; the oversized value is dropped instead.
+    frame = copy.deepcopy(SNAPSHOT) | {"controls": {
+        "version": 1,
+        "permissions": {"media": True},
+        "values": {"win_media_state": "Playing", "win_media_album_art": "/9j/4A==" * 30000},
+        "power": {"plans": []},
+    }}
+    controls = validate_message(frame, "snapshot")["controls"]
+    assert controls["values"] == {"win_media_state": "Playing"}
 
 
 @pytest.mark.parametrize("keys, expected", [

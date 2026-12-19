@@ -1,6 +1,7 @@
 """Parse and validate frames from the PC before any of it reaches entities."""
 from __future__ import annotations
 
+import base64
 import math
 import json
 from datetime import datetime
@@ -18,8 +19,27 @@ MAX_MESSAGE = 8 * 1024 * 1024
 MAX_SENSORS = 10000
 MAX_READING_ID = 512
 SOURCES = ("hwinfo", "windows", "icue", "nvidia", "coretemp", "beacn", "voicemeeter", "flux", "custom")
-KINDS = ("number", "text", "binary", "timestamp")
+KINDS = ("number", "text", "binary", "timestamp", "image")
 FLUX_OPERATIONS = ("brighter", "dimmer", "warmer", "cooler", "toggle_disable", "toggle_darkroom", "toggle_grayscale")
+# Base64 album art is the one reading value that may grow far beyond the
+# 255-character text cap; the PC downscales and re-encodes to stay under
+# 96 KiB. This cap keeps headroom over the producer's: the two constants
+# live in separate repos released independently, and a validator that is
+# exactly as strict as the producer turns any future producer bump into a
+# whole-frame rejection. Invalid image rows are dropped, never fatal (see
+# _valid_image_value).
+MAX_IMAGE_BASE64 = 128 * 1024
+
+
+def _valid_image_value(value):
+    """True when an image reading's value is a decodable Base64 string within the cap."""
+    if not isinstance(value, str) or not value or len(value) > MAX_IMAGE_BASE64:
+        return False
+    try:
+        base64.b64decode(value, validate=True)
+    except (ValueError, TypeError):
+        return False
+    return True
 
 
 class ProtocolError(Exception):
@@ -354,8 +374,12 @@ def validate_message(data: Any, kind: str, device_id: str | None = None) -> dict
         if not isinstance(values, dict) or len(values) > 32:
             raise ProtocolError("Invalid control state")
         values = controls["values"] = {
+            # win_media_album_art is sensor metadata, not a control: its Base64
+            # value would exceed the 512-character cap below and invalidate the
+            # whole frame. The PC excludes the same id in controlState()
+            # (ControllerCommands.cpp, isMediaControlId) — keep both in sync.
             key: value for key, value in values.items()
-            if isinstance(key, str) and len(key) <= 64
+            if isinstance(key, str) and len(key) <= 64 and key != "win_media_album_art"
             and (key.startswith("win_media_") or key in {"win_audio_volume", "win_audio_muted"})
         }
         for key, value in values.items():
@@ -458,6 +482,13 @@ def validate_message(data: Any, kind: str, device_id: str | None = None) -> dict
             raise ProtocolError("Invalid reading type")
         if type(row.get("available")) is not bool:
             raise ProtocolError("Invalid reading availability")
+        # Album art is cosmetic: an image row that is available but carries an
+        # invalid or oversized Base64 value is dropped, never fatal — one bad
+        # field must not take every sensor on the PC down with it.
+        if (kind == "image" and row["available"]
+                and not _valid_image_value(row.get("value"))):
+            supported.pop()
+            continue
         if kind != "number" and (row["unit"] or row.get("state_class")):
             raise ProtocolError("Non-numeric reading has numeric metadata")
         value = row.get("value")
