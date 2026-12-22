@@ -7,7 +7,8 @@ import io
 import shutil
 import sys
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
+from uuid import uuid4
 from unittest.mock import AsyncMock, patch
 
 import aiohttp
@@ -135,6 +136,51 @@ async def test_media_player_entity_picture_tracks_the_album_art(
                 f"/api/image_proxy/{art_entity_id}?token={token}&v={V1}"
             )
 
+            # The Desktop route may request an image only when the player and the
+            # image are both shared. No bearer URL is passed to a widget.
+            from custom_components.what.desktop_catalog import DesktopCatalog, VIEW
+            from custom_components.what.desktop_bridge import DesktopBridge
+            registry = er.async_get(hass)
+            art_registry_id = registry.async_get(art_entity_id).id
+            viewer = SimpleNamespace(entry_id="viewer", options={VIEW: [player.entity_id]})
+            catalog = DesktopCatalog(hass, viewer)
+
+            def desktop_cover():
+                row = catalog.row({"entity_id": player.entity_id})
+                assert token not in str(row) and "/api/image_proxy" not in str(row)
+                return row.get("artwork")
+
+            assert desktop_cover() is None
+            viewer.options = {VIEW: [player.entity_id, art_registry_id]}
+            first_cover = desktop_cover()
+            assert first_cover == {"entity_id": art_entity_id, "registry_id": art_registry_id, "revision": art_state.state}
+
+            async def desktop_preview(reference, expected):
+                # Use the same independent image request as the Qt player.
+                socket = AsyncMock()
+                bridge = DesktopBridge(hass, viewer, socket)
+                try:
+                    binding = {key: reference[key] for key in ("entity_id", "registry_id")}
+                    await bridge.submit({"op": "detail", "id": uuid4().hex, "kind": "image", "binding": binding})
+                    await hass.async_block_till_done()
+                    socket.send_json.assert_awaited_once()
+                    reply = socket.send_json.await_args.args[0]
+                    assert reply["ok"] is (expected is not None)
+                    assert token not in str(reply) and "/api/image_proxy" not in str(reply)
+                    if expected is None:
+                        assert "data" not in reply
+                        return
+                    header, encoded = reply["data"]["image"].split(",", 1)
+                    assert header == "data:image/jpeg;base64"
+                    with Image.open(io.BytesIO(base64.b64decode(encoded))) as actual, \
+                            Image.open(io.BytesIO(base64.b64decode(expected))) as wanted:
+                        assert actual.size == wanted.size
+                        assert actual.convert("RGB").getpixel((8, 8)) == wanted.convert("RGB").getpixel((8, 8))
+                finally:
+                    await bridge.close()
+
+            await desktop_preview(first_cover, JPEG)
+
             async def fetch_art(expected):
                 url = _media_player_state(hass).attributes["entity_picture"]
                 async with aiohttp.ClientSession() as session:
@@ -180,6 +226,16 @@ async def test_media_player_entity_picture_tracks_the_album_art(
 
             await fetch_art(JPEG2)
 
+            second_cover = desktop_cover()
+            assert second_cover and second_cover != first_cover
+            await desktop_preview(second_cover, JPEG2)
+            viewer.options = {VIEW: [player.entity_id]}
+            assert desktop_cover() is None
+            await desktop_preview(second_cover, None)
+            viewer.options = {VIEW: [player.entity_id, art_registry_id]}
+            assert desktop_cover() == second_cover
+            await desktop_preview(second_cover, JPEG2)
+
             # HA rotates proxy tokens without sending a coordinator update.
             art_entity = next(
                 e for e in hass.data[DATA_COMPONENT].entities
@@ -205,6 +261,7 @@ async def test_media_player_entity_picture_tracks_the_album_art(
             assert hass.states.get(art_entity_id).state == "unavailable"
             assert _media_player_state(hass).attributes.get("entity_picture") is None
             assert await art_entity.async_image() is None
+            assert desktop_cover() is None
             coordinator._accept(await incoming(changed))
             await hass.async_block_till_done()
             await fetch_art(JPEG2)
@@ -220,6 +277,7 @@ async def test_media_player_entity_picture_tracks_the_album_art(
             assert hass.states.get(art_entity_id).state == "unavailable"
             assert _media_player_state(hass).attributes.get("entity_picture") is None
             assert await art_entity.async_image() is None
+            assert desktop_cover() is None
             coordinator._accept(await incoming(frame))
             await hass.async_block_till_done()
             await fetch_art(JPEG)
@@ -228,6 +286,8 @@ async def test_media_player_entity_picture_tracks_the_album_art(
             er.async_get(hass).async_update_entity(art_entity_id, new_entity_id=renamed)
             await hass.async_block_till_done()
             assert coordinator.album_art_entity_id == renamed
+            assert desktop_cover()["entity_id"] == renamed
+            await desktop_preview(desktop_cover(), JPEG)
             assert coordinator._entity_ids([ART_ID]) == [renamed]
             assert f"/{renamed}?" in _media_player_state(hass).attributes["entity_picture"]
             await fetch_art(JPEG)
@@ -236,5 +296,6 @@ async def test_media_player_entity_picture_tracks_the_album_art(
             await hass.async_block_till_done()
             assert _media_player_state(hass).attributes.get("entity_picture") is None
             assert await art_entity.async_image() is None
+            assert desktop_cover() is None
     finally:
         await hass.async_stop()

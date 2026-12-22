@@ -43,7 +43,7 @@ def field(name, kind, **options):
             "required": True, **options}
 
 
-def controls(entity_id, attrs, has_service, script_fields=None):
+def controls(entity_id, attrs, has_service, script_fields=None, *, allow_script_toggle=False):
     """Generate the same action contract used by discovery and by execution."""
     domain, key = entity_id.split(".", 1)
     features = attrs.get("supported_features", 0)
@@ -99,6 +99,11 @@ def controls(entity_id, attrs, has_service, script_fields=None):
     if domain == "script":
         add(key, "Run script", *(script_fields or []))
         add("turn_off", "Stop script")
+        # Let HA decide the direction at execution time. A toggle cannot
+        # supply variables or replace an input form on a parameterised script.
+        if (allow_script_toggle and not script_fields and key not in {"toggle", "turn_on", "turn_off", "reload"}
+                and has_service(domain, key) and has_service(domain, "turn_off")):
+            add("toggle", "Toggle script")
     if domain in {"number", "input_number"}:
         add("set_value", "Set value", number("value", attrs.get("min", 0), attrs.get("max", 100), attrs.get("step", 1)))
     if domain in {"select", "input_select"}:

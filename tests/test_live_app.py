@@ -83,9 +83,18 @@ class SharedMemoryFixture:
 
 def wait_for_listener(process, profile):
     settings_path = profile / 'test-settings.yaml'
-    for _ in range(150):
+    for attempt in range(150):
         assert process.poll() is None, 'Test WHAT exited before opening its listener'
-        settings = yaml.safe_load(settings_path.read_text(encoding='utf-8'))['settings']
+        # Windows can briefly deny reads while Qt replaces the settings file.
+        # Keep the startup deadline and surface a persistent access error.
+        try:
+            raw = settings_path.read_text(encoding='utf-8')
+        except (PermissionError, FileNotFoundError):
+            if attempt == 149:
+                raise
+            time.sleep(.1)
+            continue
+        settings = yaml.safe_load(raw)['settings']
         if settings.get('port') and settings.get('test_token') and (profile / 'test-certificate.pem').is_file():
             return settings
         time.sleep(.1)

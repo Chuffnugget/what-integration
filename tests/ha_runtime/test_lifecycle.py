@@ -168,7 +168,7 @@ async def test_platforms_reconnect_reload_and_unload(tmp_path, start_offline, ca
     from test_protocol import SNAPSHOT, APP, CONNECTION, CONNECTION_CONFIG, VOICEMEETER, VM_SOLO, VM_EQ, lighting_snapshot
     from test_commands import controls
     from test_beacn import STATE
-    from test_displays import DISPLAYS
+    from test_displays import DISPLAYS, DDC
     from test_icue import ICUE
     from test_icue_automation import AUTO
     from test_icue_lighting import LIGHTING
@@ -203,6 +203,32 @@ async def test_platforms_reconnect_reload_and_unload(tmp_path, start_offline, ca
         frame["sensors"].append({
             "id": identifier, "name": name, "source": "flux", "group": "f.lux", "unit": unit,
             "kind": "number", "state_class": "measurement", "type": 0, "available": True, "value": value,
+        })
+    # Include IDs already supplied by the built-in app diagnostics. A PC can
+    # now select these in a sensor picker without duplicating them in HA.
+    monitors = (
+        ("what", "app_cpu", "number", "%", 3.5, None),
+        ("what", "app_memory", "number", "MiB", 118, "data_size"),
+        ("what", "app_uptime", "number", "s", 120, "duration"),
+        ("what", "app_logging_enabled", "binary", "", False, None),
+        ("what", "app_certificate_expiry", "timestamp", "", "2027-01-01T00:00:00Z", "timestamp"),
+        ("obs", "obs_connected", "binary", "", True, "connectivity"),
+        ("obs", "obs_stream_active", "binary", "", True, "running"),
+        ("obs", "obs_record_active", "binary", "", False, "running"),
+        ("obs", "obs_scene", "text", "", "Desktop", None),
+        ("obs", "obs_stream_bytes", "number", "B", 2048, "data_size"),
+        ("obs", "obs_render_ms", "number", "ms", 3.25, "duration"),
+        ("network", "network_internet", "binary", "", True, "connectivity"),
+        ("network", "network_reachable", "binary", "", False, "connectivity"),
+        ("network", "network_address", "text", "", "192.0.2.1", None),
+        ("network", "network_ping_ms", "number", "ms", 12, "duration"),
+        ("windows", "win_opt_windows_updates_reboot", "binary", "", True, "problem"),
+    )
+    for source, identifier, kind, unit, value, _ in monitors:
+        frame["sensors"].append({
+            "id": identifier, "name": identifier, "source": source, "group": "Monitor", "unit": unit,
+            "kind": kind, "state_class": "measurement" if kind == "number" else "",
+            "type": 0, "available": True, "value": value,
         })
     frame["app"]["control_enabled"] = True
     frame["announcements"] = {"enabled": True, "state": "idle", "volume": 0.7, "muted": False, "error": ""}
@@ -266,6 +292,31 @@ async def test_platforms_reconnect_reload_and_unload(tmp_path, start_offline, ca
             missing = [entity.entity_id for entity in entities if not entity.disabled and hass.states.get(entity.entity_id) is None]
             assert not missing
             identities = {entity.unique_id: entity.entity_id for entity in entities}
+            modules = {key: device for device in dr.async_entries_for_config_entry(
+                dr.async_get(hass), entry.entry_id
+            ) for domain, key in device.identifiers if domain == "what"}
+            for source, identifier, kind, unit, value, device_class in monitors:
+                uid = "audit-pc_" + identifier
+                selected = [entity for entity in entities if entity.unique_id == uid]
+                assert len(selected) == 1, identifier
+                entity = selected[0]
+                assert entity.domain == ("binary_sensor" if kind == "binary" else "sensor")
+                if source == "what":
+                    assert entity.device_id == coordinator.parent_device_id
+                else:
+                    device = modules["audit-pc_module_" + source]
+                    assert entity.device_id == device.id and device.via_device_id == coordinator.parent_device_id
+                state = hass.states.get(entity.entity_id)
+                assert state.attributes.get("device_class") == device_class, identifier
+                if kind == "binary":
+                    assert state.state == ("on" if value else "off")
+                if kind == "text":
+                    assert state.state == value
+                if kind == "number":
+                    assert state.attributes.get("unit_of_measurement") == unit
+                    assert abs(float(state.state) - value) < 1
+                if kind == "timestamp":
+                    assert state.state.startswith("2027-01-01T00:00:00")
             assert "audit-pc_entity_cleanup_preview" in identities
             assert "audit-pc_entity_cleanup_remove" not in identities
             flux = next(device for device in dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
@@ -367,9 +418,38 @@ async def test_platforms_reconnect_reload_and_unload(tmp_path, start_offline, ca
                 await hass.services.async_call("button", "press", {"entity_id": dimmer}, blocking=True)
             coordinator.client.command.assert_awaited_once_with("flux", {"operation": "dimmer"})
             coordinator.client.command.side_effect = None
+            # DDC/CI can finish probing after the initial layout snapshot.
+            ddc_frame = copy.deepcopy(frame)
+            displays = ddc_frame["displays"]
+            displays.update(control_enabled=False, ddc_enabled=True, ddc_control_enabled=True)
+            monitor = displays["monitors"][0]
+            monitor["ddc"] = copy.deepcopy(DDC)
+            coordinator._accept(ddc_frame)
+            await hass.async_block_till_done()
+            ddc_ids = {}
+            for feature in ("brightness", "contrast", "input"):
+                domain = "select" if feature == "input" else "number"
+                unique_id = f"audit-pc_windows_displays_{monitor['id']}_{feature}"
+                assert unique_id not in identities
+                entity_id = registry.async_get_entity_id(domain, "what", unique_id)
+                assert registry.async_get(entity_id).device_id == modules["audit-pc_module_windows"].id
+                identities[unique_id] = ddc_ids[feature] = entity_id
+            level = hass.states.get(ddc_ids["brightness"])
+            assert float(level.state) == 20 and level.attributes["unit_of_measurement"] == "%"
+            assert float(hass.states.get(ddc_ids["contrast"]).state) == 60
+            assert hass.states.get(ddc_ids["input"]).state == "HDMI 1"
+            await hass.services.async_call(
+                "number", "set_value", {"entity_id": ddc_ids["brightness"], "value": 0}, blocking=True)
+            coordinator.client.command.assert_awaited_with(
+                "display", {"operation": "ddc", "monitor": monitor["id"], "feature": "brightness", "value": 0}, timeout=30)
+            await hass.services.async_call(
+                "select", "select_option", {"entity_id": ddc_ids["input"], "option": "DisplayPort 1"}, blocking=True)
+            coordinator.client.command.assert_awaited_with(
+                "display", {"operation": "ddc", "monitor": monitor["id"], "feature": "input", "value": 15}, timeout=30)
             coordinator._accept(copy.deepcopy(frame))
             await hass.async_block_till_done()
             assert hass.states.get(dimmer).state == "unavailable"
+            assert all(hass.states.get(entity_id).state == "unavailable" for entity_id in ddc_ids.values())
             gain = identities["audit-pc_voicemeeter_control_strip_0_gain"]
             mute = identities["audit-pc_voicemeeter_control_strip_0_mute"]
             assert float(hass.states.get(gain).state) == -8.5 and hass.states.get(mute).state == "off"

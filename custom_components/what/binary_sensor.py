@@ -52,6 +52,13 @@ class WindowsBinarySensor(WhatEntity, BinarySensorEntity):
         super().__init__(coordinator, identifier, f"{row['group']} {row['name']}")
         self.identifier = identifier
         self.coordinator_context = ReadingContext(identifier)
+        if identifier in {"obs_connected", "network_link", "network_internet", "network_ipv4",
+                          "network_ipv6", "network_reachable"}:
+            self._attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
+        elif identifier in {"obs_record_active", "obs_stream_active", "obs_replay_buffer", "obs_virtual_camera"}:
+            self._attr_device_class = BinarySensorDeviceClass.RUNNING
+        elif identifier == "win_opt_windows_updates_reboot":
+            self._attr_device_class = BinarySensorDeviceClass.PROBLEM
         # No lock device class: Windows' value is True when locked, the inverse
         # of HA's lock binary_sensor semantics. Preserve the plain boolean.
 

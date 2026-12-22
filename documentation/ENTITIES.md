@@ -2,6 +2,20 @@
 
 ## Entities
 
+### Monitor controls
+
+The PC's Windows device can expose these DDC/CI controls per active monitor
+when you grant the [separate monitor permission](DISPLAYS.md#monitor-controls-over-ddcci).
+
+| Entity | Reported value |
+| --- | --- |
+| Brightness number | Monitor backlight setting, 0–100% |
+| Contrast number | Monitor contrast setting, 0–100% |
+| Input source select | Current hardware input, with options advertised by that monitor |
+
+Each entity requires support from the monitor and the connection to the PC.
+Changing inputs can cause the monitor to stop responding to that PC.
+
 ### f.lux
 
 1. On the PC, enable **Modules → f.lux** in WHAT and click **Copy URL**.

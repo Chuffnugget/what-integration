@@ -8,7 +8,7 @@ from homeassistant.loader import async_get_integration
 from .connection_info import connection_info
 from .const import DOMAIN, PROTOCOL_VERSION
 
-MODULES = ("windows", "hwinfo", "coretemp", "nvidia", "beacn", "voicemeeter", "icue",
+MODULES = ("what", "windows", "hwinfo", "obs", "network", "coretemp", "nvidia", "beacn", "voicemeeter", "icue",
            "icue_automation", "wallpaper", "flux", "custom", "dynamic_lighting", "displays")
 FLAGS = ("enabled", "connected", "ready", "healthy", "running", "installed", "available",
          "extended_enabled", "control_enabled", "cloud", "busy", "reconnect_pending")

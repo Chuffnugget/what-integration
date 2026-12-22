@@ -109,6 +109,20 @@ def test_internal_delta_hints_preserve_baseline_and_ignore_wire_claims():
     assert not removed.readings
 
 
+@pytest.mark.parametrize("source,identifier,unit", [
+    ("obs", "obs_fps", "fps"), ("network", "network_ping_ms", "ms"),
+])
+def test_monitor_availability_across_full_and_delta_streams(source, identifier, unit):
+    initial = full()
+    row = initial["sensors"][0]
+    row.update(id=identifier, source=source, unit=unit, value=59.94)
+    stream = StreamState()
+    assert stream.accept(initial, "pc-1", True)["sensors"][0]["source"] == source
+    row = row | {"available": False, "value": None}
+    update = stream.accept(delta(sensors=[row]), "pc-1", True)["sensors"][0]
+    assert update["value"] is None and update["available"] is False
+
+
 def test_coretemp_source_survives_full_and_delta_streams():
     initial = full()
     row = initial["sensors"][0]

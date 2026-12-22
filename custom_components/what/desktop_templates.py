@@ -11,7 +11,8 @@ from homeassistant.helpers.template import Template
 from .desktop_controls import DesktopError
 
 ENTITY = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+")
-HELPERS = {"states": 1, "is_state": 2, "state_attr": 2, "is_state_attr": 3, "has_value": 1}
+HELPERS = {"states": 1, "is_state": 2, "state_attr": 2, "is_state_attr": 3, "has_value": 1,
+           "what_is_number": 1}
 FILTERS = {"float", "int", "round", "abs", "lower", "upper", "title", "trim", "default", "bool", "string"}
 ARITHMETIC = (nodes.Add, nodes.Sub, nodes.Mul, nodes.Div, nodes.Mod, nodes.Neg, nodes.Pos)
 ALLOWED = (nodes.Template, nodes.Output, nodes.TemplateData, nodes.Const, nodes.Call, nodes.Filter,
@@ -74,7 +75,7 @@ def dependencies(source):
         for node in descendants:
             if isinstance(node, nodes.Name):
                 if id(node) not in callees or node.name not in HELPERS:
-                    raise DesktopError("Use states(), is_state(), state_attr(), is_state_attr() or has_value().")
+                    raise DesktopError("Use states(), is_state(), state_attr(), is_state_attr(), has_value() or what_is_number().")
             elif not isinstance(node, ALLOWED):
                 raise DesktopError("This Jinja operation is unavailable in widget templates.")
             if isinstance(node, nodes.Call):
@@ -110,7 +111,16 @@ def render(catalog, source):
             return row["icon"] or None
         return row["attributes"].get(attribute)
 
+    def numeric_state(entity):
+        # Equivalent to is_number(states('...')) for a literal, shared entity.
+        # Never resolve an entity outside the rows authorised above.
+        try:
+            return math.isfinite(float(rows[entity]["state"]))
+        except (TypeError, ValueError, OverflowError):
+            return False
+
     variables = {
+        "what_is_number": numeric_state,
         "states": lambda entity: rows[entity]["state"],
         "is_state": lambda entity, value: rows[entity]["state"] == value,
         "has_value": lambda entity: rows[entity]["state"] not in ("unknown", "unavailable"),

@@ -15,7 +15,7 @@ from what_under_test.entity_cleanup import cleanup_candidates
 def test_control_module(identifier, module):
     assert module_for(identifier, {}) == module
 
-@pytest.mark.parametrize("source", ["windows", "hwinfo", "nvidia", "coretemp", "beacn", "icue"])
+@pytest.mark.parametrize("source", ["windows", "hwinfo", "nvidia", "coretemp", "beacn", "icue", "obs", "network"])
 def test_reading_module(source):
     assert module_for("opaque", {"opaque": {"source": source}}) == source
 

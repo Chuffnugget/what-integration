@@ -361,6 +361,28 @@ async def test_pairing_rejects_invalid_details(flow_hass, pc_client, mode):
     pc_client.assert_not_called()
 
 
+async def test_reconfigure_lan_only_to_cloud_only_keeps_grants(flow_hass, paired_entry, pc_client):
+    flow_hass.config_entries.async_update_entry(paired_entry, options={
+        "direct_enabled": True, "direct_address_source": "manual", "remote_enabled": False,
+        "desktop_access": "selected", "desktop_view": ["sensor.room"],
+    })
+    result = await flow_hass.config_entries.flow.async_init(
+        "what", context={"source": "reconfigure", "entry_id": paired_entry.entry_id})
+    result = await choose_connection(flow_hass, result, "api")
+    submitted = {"host": "", "token": PAIRING["token"], "fingerprint": PAIRING["fingerprint"], **DETAILS}
+    with patch.object(flow_hass.config_entries, "async_schedule_reload"):
+        result = await flow_hass.config_entries.flow.async_configure(result["flow_id"], submitted)
+    assert result["reason"] == "reconfigure_successful"
+    assert paired_entry.unique_id == HELLO["device_id"]
+    assert paired_entry.options["remote_enabled"]
+    assert not paired_entry.options["direct_enabled"] and not paired_entry.options["mqtt_enabled"]
+    assert paired_entry.options["direct_address_source"] == "disabled"
+    assert paired_entry.options["desktop_access"] == "selected"
+    assert paired_entry.options["desktop_view"] == ["sensor.room"]
+    assert paired_entry.data["host"] == "localhost"
+    pc_client.assert_not_called()
+
+
 async def test_remote_reconfigure_keeps_identity(flow_hass, paired_entry, pc_client):
     result = await flow_hass.config_entries.flow.async_init(
         "what", context={"source": "reconfigure", "entry_id": paired_entry.entry_id})

@@ -11,6 +11,32 @@ its own subscriptions, in-flight requests and route lifetime. Route changes disc
 old results and refresh state. An action with a lost acknowledgement is never retried
 automatically.
 
+The catalogue `search` request can include `continuous: true` with the usual
+offset and limit. Integration 0.0.6 can reuse the ordered entity and registry
+IDs for a matching general search for up to 30 seconds. Offset zero starts a
+fresh search. The server still checks identity, filters and sharing for rows it
+returns. Scrolling grants no access to an earlier state or permission. Older
+servers can ignore this hint.
+
+For a device card, `device_id` limits the results to shared entities belonging
+to one Home Assistant device. Use a 32-character lowercase hexadecimal device
+ID. A successful result includes the same ID as `device_filter`. The client
+discards missing or mismatched filters to avoid showing an unfiltered list
+from an older integration. Device searches do not reuse the scrolling index.
+
+For an `action` or `detail` request bound by entity name alone, WHAT can send
+`expected_registry_id` alongside `binding`. This is the registry ID seen when
+the request was created. An empty string means the row had no registry entry.
+Home Assistant checks for a mismatch on arrival and rechecks the original
+identity before dispatch or detail delivery. It still resolves the name and
+checks the current grants. The extra field cannot grant access or redirect
+a request to a renamed entity.
+
+Older clients can omit the field. In that case the integration can detect
+changes only from receipt onward. Older integrations ignore the field. If
+neither device has a registry entry, a reused name alone cannot distinguish
+the two devices.
+
 If a request reaches the limit for concurrent Desktop reads or the per-second
 request limit, the integration replies with an unsuccessful `desktop_result`.
 An action rejected as busy has not started. Cancellations of pending reads are
@@ -361,6 +387,35 @@ Optional controls.input_enabled is a boolean (absent means unsupported/disabled)
 ### Display editor extension
 
 `displays.layout_editor: true` advertises whole-arrangement editing. Monitors optionally include `modes` (up to 256 `{width,height,refresh}` choices in unrotated orientation). The `display` command accepts `{operation:"apply", layout:[...], expected:[...]}`. Both arrays contain 1 to 32 active rows with `id`, `group`, integer `x/y/width/height/rotation` and optional numeric `refresh`. Rotation uses CCD values 1 to 4. `expected` must match the current Windows arrangement. The requested layout must contain one desktop group at 0,0; independent groups cannot overlap. Missing monitors, invalid geometry, changed base layouts and revoked permissions are rejected. Existing recovery rules and command leases remain in force.
+
+### Monitor DDC/CI extension
+
+The optional `displays.ddc_enabled`, `ddc_control_enabled` and `ddc_busy`
+flags are booleans. DDC/CI writes require monitor control permission on
+the PC and installation. Cloud peers, including cloud-scoped MQTT, also
+require **Allow monitor control over cloud connections** on the PC.
+The layout permission `control_enabled` is independent.
+Missing DDC/CI permission flags deny monitor commands.
+
+Each monitor can include a `ddc` object. `brightness` and `contrast` are
+independently optional integer percentages from 0 to 100. Input selection
+requires both `input` and `inputs`. The latter contains 2–32 `{value,label}`
+choices. Each value is a unique integer from 1 to 255. Each label is a
+nonblank printable string up to 128 characters. The current input must match
+one of the advertised codes.
+
+The existing `display` command accepts a single monitor setting over the
+active WHAT API or MQTT connection. These example arguments request 20%
+brightness.
+
+```json
+{"operation":"ddc","monitor":"aaaaaaaaaaaaaaaaaaaaaaaa","feature":"brightness","value":20}
+```
+
+The feature is `brightness`, `contrast` or `input`. The input command carries
+the advertised numeric code. The integration waits for confirmed state and
+never retries automatically, including when the input switch disconnects
+the PC.
 
 ## Multiple Installations
 

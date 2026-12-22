@@ -651,6 +651,15 @@
     "enable_displays_and_its_ha_control_permission_on_the": {
       "message": "Enable Displays and its Home Assistant control permission on the PC; resolve any interrupted/failed display change first"
     },
+    "monitor_ddc_unavailable": {
+      "message": "Check that the monitor is active and that WHAT allows Home Assistant to control DDC/CI."
+    },
+    "monitor_ddc_invalid_level": {
+      "message": "Use a whole percentage from 0 to 100."
+    },
+    "monitor_ddc_invalid_input": {
+      "message": "This monitor input is no longer available."
+    },
     "this_monitor_mode_is_no_longer_available": {
       "message": "This monitor mode is no longer available"
     },

@@ -1,9 +1,16 @@
-"""Per-monitor desktop controls and named whole-PC layouts."""
+"""Per-monitor desktop and DDC/CI controls and named whole-PC layouts."""
 import aiohttp
-from homeassistant.components.select import SelectEntity
 from homeassistant.components.button import ButtonEntity
+from homeassistant.components.number import NumberEntity, NumberMode
+from homeassistant.components.select import SelectEntity
 from homeassistant.exceptions import HomeAssistantError
 from .entity import WhatEntity
+from .select_options import option_labels
+
+
+def _can_control_ddc(coordinator, module):
+    return (module.get("ddc_enabled") and module.get("ddc_control_enabled")
+            and coordinator.client.commands)
 
 
 def discover_displays(entry, add, platform):
@@ -14,17 +21,28 @@ def discover_displays(entry, add, platform):
         if not module.get("enabled"):
             return
         entities = []
-        if "global" not in seen:
+        if platform != "number" and "global" not in seen:
             seen.add("global")
             entities.extend([DisplayLayout(coordinator)] if platform == "select" else
                             [DisplayRecovery(coordinator, "keep"), DisplayRecovery(coordinator, "revert")])
+        ddc = platform != "button" and _can_control_ddc(coordinator, module)
         for monitor in module.get("monitors", []):
-            if monitor["id"] in seen:
+            identifier = monitor["id"]
+            if platform != "number" and identifier not in seen:
+                seen.add(identifier)
+                entities.append(
+                    DisplayMode(coordinator, monitor) if platform == "select" else DisplayPrimary(coordinator, monitor),
+                )
+            # Probing can finish after the layout arrives. Each feature can also
+            # disappear and return independently, e.g. when changing image mode.
+            if not ddc or not monitor["connected"] or not monitor["enabled"]:
                 continue
-            seen.add(monitor["id"])
-            entities.append(
-                DisplayMode(coordinator, monitor) if platform == "select" else DisplayPrimary(coordinator, monitor),
-            )
+            for feature in (("brightness", "contrast") if platform == "number" else ("input",)):
+                if feature not in monitor.get("ddc", {}) or (identifier, feature) in seen:
+                    continue
+                seen.add((identifier, feature))
+                entities.append(DisplayLevel(coordinator, monitor, feature) if platform == "number"
+                                else DisplayInput(coordinator, monitor))
         if entities:
             add(entities)
     entry.async_on_unload(coordinator.async_add_listener(update))
@@ -43,10 +61,13 @@ class DisplayEntity(WhatEntity):
     def monitor(self):
         return next((m for m in self.module.get("monitors", []) if m["id"] == self.monitor_id), None)
     @property
-    def available(self):
+    def ready(self):
         return bool(self.coordinator.last_update_success and self.module.get("enabled") and self.module.get("available")
-                    and self.module.get("control_enabled") and not self.module.get("busy") and not self.module.get("pending")
+                    and not self.module.get("busy") and not self.module.get("pending")
                     and (self.monitor_id is None or self.monitor is not None))
+    @property
+    def available(self):
+        return self.ready and self.module.get("control_enabled", False)
     @property
     def extra_state_attributes(self):
         result = {
@@ -67,6 +88,11 @@ class DisplayEntity(WhatEntity):
             self.async_write_ha_state()
     async def send(self, **args):
         if not self.available:
+            if args.get("operation") == "ddc":
+                raise HomeAssistantError(
+                    "Check that the monitor is active and that WHAT allows Home Assistant to control DDC/CI.",
+                    translation_domain="what", translation_key="monitor_ddc_unavailable",
+                )
             raise HomeAssistantError(
                 "Enable Displays and its Home Assistant control permission on the PC; resolve any interrupted/failed display change first",
                 translation_domain="what",
@@ -81,6 +107,82 @@ class DisplayEntity(WhatEntity):
                     or "Display command timed out; not retried. Check the PC and its recovery notice."
                 ),
             ) from err
+
+
+class DisplayDdcControl(DisplayEntity):
+    """Use a separate permission from desktop layout control."""
+
+    def __init__(self, coordinator, monitor, feature):
+        label = "input source" if feature == "input" else feature
+        super().__init__(coordinator, f"{monitor['id']}_{feature}", f"{monitor['name']} {label}", monitor["id"])
+        self.feature = feature
+
+    @property
+    def settings(self):
+        return (self.monitor or {}).get("ddc", {})
+
+    @property
+    def available(self):
+        monitor = self.monitor
+        return bool(self.ready and _can_control_ddc(self.coordinator, self.module)
+                    and not self.module.get("ddc_busy") and monitor["connected"] and monitor["enabled"]
+                    and self.feature in self.settings)
+
+    async def set_feature(self, value):
+        await self.send(operation="ddc", monitor=self.monitor_id, feature=self.feature, value=value)
+
+
+class DisplayLevel(DisplayDdcControl, NumberEntity):
+    _attr_native_unit_of_measurement = "%"
+    _attr_native_min_value = 0
+    _attr_native_max_value = 100
+    _attr_native_step = 1
+    _attr_mode = NumberMode.SLIDER
+
+    def __init__(self, coordinator, monitor, feature):
+        super().__init__(coordinator, monitor, feature)
+        self._attr_icon = "mdi:brightness-6" if feature == "brightness" else "mdi:contrast-circle"
+
+    @property
+    def native_value(self):
+        return self.settings.get(self.feature)
+
+    async def async_set_native_value(self, value):
+        if type(value) not in (int, float) or not 0 <= value <= 100 or value != int(value):
+            raise HomeAssistantError(
+                "Use a whole percentage from 0 to 100.",
+                translation_domain="what", translation_key="monitor_ddc_invalid_level",
+            )
+        await self.set_feature(int(value))
+
+
+class DisplayInput(DisplayDdcControl, SelectEntity):
+    _attr_icon = "mdi:video-input-hdmi"
+
+    def __init__(self, coordinator, monitor):
+        super().__init__(coordinator, monitor, "input")
+
+    @property
+    def choices(self):
+        return option_labels((item["label"], str(item["value"])) for item in self.settings.get("inputs", []))
+
+    @property
+    def options(self):
+        return list(self.choices)
+
+    @property
+    def current_option(self):
+        current = self.settings.get("input")
+        return next((label for label, code in self.choices.items() if int(code) == current), None)
+
+    async def async_select_option(self, option):
+        code = self.choices.get(option)
+        if code is None:
+            raise HomeAssistantError(
+                "This monitor input is no longer available.",
+                translation_domain="what", translation_key="monitor_ddc_invalid_input",
+            )
+        await self.set_feature(int(code))
 
 
 class DisplayMode(DisplayEntity, SelectEntity):

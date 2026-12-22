@@ -89,6 +89,26 @@ private certificate key on the PC.
 
 Pair your PC, then pick an entity in WHAT Desktop. Lights get their brightness and colour controls, air conditioners get their temperature and mode controls, and sensors show readings. By default the pairing can operate supported entities you add later, too. You can choose view-only access or restrict controls to selected entities. Each Home Assistant installation manages its own PCs. [Set up Desktop access and saved actions](documentation/DESKTOP.md)
 
+With integration 0.0.6 or later and Windows beta.11 or later, WHAT Desktop loads more results
+as you scroll. It can also show the shared entities for a device in a supported
+dashboard card. A device ID alone gives the PC no extra permissions. Existing
+sharing and action restrictions apply to each result. Reopen the search to
+pick up newly registered entities immediately. A shared WHAT Display arrangement
+sensor lets Desktop draw a read-only monitor diagram. The preview includes
+screen numbers, sizes, positions and primary status. It omits hardware IDs.
+
+Integration 0.0.8 keeps an unavailable registry-bound widget separate from a
+name-only widget when Home Assistant reuses an entity name. Windows beta.13
+also recognises stale replies from earlier companions.
+
+Integration 0.0.7 and later support selecting entities shared by name before
+Home Assistant assigned their registry IDs. A saved widget keeps its original
+registry identity if another entity later reuses the same name.
+
+WHAT CPU usage, process memory and uptime are built-in PC diagnostics. The
+paired app sends them with its status on the active connection. They keep their
+existing Home Assistant entities independently of optional sensor sharing.
+
 ## Dashboard cards
 
 Add **WHAT Sensor Panel** from the dashboard card picker to show compact sensor
@@ -114,6 +134,14 @@ PC access. See [remote API setup](documentation/REMOTE.md) and
 
 ## Sensors and controls
 
+Windows beta.11 adds a WHAT group for app and module status, read-only OBS
+Studio readings and PC connectivity readings. Enable the modules on Windows
+and select individual sensors for sharing in the Sensor Browser. Check the
+selected scene names and network details before enabling cloud sharing. DNS
+and ping are manual tools on the PC. The Windows Update restart flag keeps
+its existing entity ID and can be collected separately from the update count
+in Windows module settings.
+
 WHAT supports Windows readings and controls, HWiNFO, Core Temp, NVIDIA NVML,
 BEACN, Voicemeeter, f.lux, iCUE RGB, iCUE Automation and Wallpaper Engine. Availability depends on
 hardware, source applications and the permissions enabled in WHAT.
@@ -138,6 +166,13 @@ mixer goes offline or you revoke access. [Voicemeeter entity reference](document
 Controls include media and volume, power plans, display layouts, notifications,
 lighting and optional keyboard, mouse or shell actions. Individual LED entities
 are disabled by default. Disconnected or unsupported features become unavailable.
+
+With integration 0.0.9 and a DDC/CI-capable WHAT app, enable monitor controls
+under **Modules → Windows → Displays** and select **Allow Home Assistant to
+control monitors**. For cloud connections, also select **Allow monitor control
+over cloud connections**. The Windows device gains brightness and contrast
+sliders and an input selector where supported.
+[Monitor setup and automation example](documentation/DISPLAYS.md#monitor-controls-over-ddcci)
 
 Create custom readings on WHAT's **Sensors** page and saved commands on its
 **Commands** page. Their IDs survive renaming. HA receives selected readings;

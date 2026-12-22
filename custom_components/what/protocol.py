@@ -25,7 +25,8 @@ from .voicemeeter_protocol import validate_controls as validate_voicemeeter_cont
 MAX_MESSAGE = 8 * 1024 * 1024
 MAX_SENSORS = 10000
 MAX_READING_ID = 512
-SOURCES = ("hwinfo", "windows", "icue", "nvidia", "coretemp", "beacn", "voicemeeter", "flux", "custom")
+SOURCES = ("hwinfo", "windows", "icue", "nvidia", "coretemp", "beacn", "voicemeeter", "flux", "custom",
+           "obs", "network", "what")
 KINDS = ("number", "text", "binary", "timestamp", "image")
 FLUX_OPERATIONS = ("brighter", "dimmer", "warmer", "cooler", "toggle_disable", "toggle_darkroom", "toggle_grayscale")
 # Allow headroom over the Windows encoder's 96 KiB limit.

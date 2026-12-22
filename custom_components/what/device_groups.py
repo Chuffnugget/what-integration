@@ -2,6 +2,7 @@
 from .connection_info import APP_SENSORS, CONNECTION_SENSORS
 
 MODULES = {"windows": "Windows", "hwinfo": "HWiNFO", "nvidia": "NVIDIA",
+           "obs": "OBS Studio", "network": "PC connectivity",
            "coretemp": "Core Temp", "beacn": "BEACN", "voicemeeter": "Voicemeeter",
            "wallpaper": "Wallpaper Engine", "icue": "iCUE", "flux": "f.lux", "custom": "Custom"}
 DIAGNOSTICS = {"entity_cleanup", "connection", "source_status", "source_problem", "license", "windows_problem",
@@ -20,6 +21,7 @@ def module_for(identifier, readings):
         return "hwinfo"
     for prefix, module in (("wallpaper_", "wallpaper"), ("beacn_", "beacn"), ("icue_", "icue"),
                            ("custom_", "custom"), ("voicemeeter_", "voicemeeter"), ("flux_", "flux"),
+                           ("obs_", "obs"), ("network_", "network"),
                            ("win_", "windows"), ("windows_", "windows"), ("command_", "windows")):
         if identifier.startswith(prefix):
             return module

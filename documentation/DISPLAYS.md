@@ -21,6 +21,51 @@ complete layout.
 
 The app can request a mixed arrangement such as two mirrored monitors plus another extended monitor. Windows and the graphics driver must support the requested paths and modes; particularly, cross-adapter mirroring may not be possible. Errors include the Windows error code in the on-screen status and diagnostic log.
 
+## Monitor controls over DDC/CI
+
+Integration 0.0.9 adds DDC/CI controls for compatible WHAT apps. Update the
+companion on Home Assistant, restart Home Assistant and keep your existing
+WHAT entry. The same controls work over WHAT API and MQTT.
+
+1. Enable DDC/CI in the monitor's on-screen menu if it has that setting.
+2. On the PC, enable **Modules → Windows → Displays** and **Enable DDC/CI
+   monitor controls**. Select **Allow Home Assistant to control monitors**.
+   The selected Home Assistant installation must also allow controls.
+   Permission to change display layouts is separate.
+3. For a cloud connection, including MQTT configured with cloud scope, also
+   select **Allow monitor control over cloud connections**. Leave it off to
+   restrict monitor commands to local connections.
+4. On the PC's Windows device in Home Assistant, search for the monitor model.
+   Brightness and contrast are number entities accepting whole percentages.
+   Input source is a select entity when the monitor reports its current input
+   and at least two choices.
+
+To set the backlight to 20%, replace the example entity ID with the one
+shown on your Windows device.
+
+```yaml
+action: number.set_value
+target:
+  entity_id: number.your_pc_windows_monitor_brightness
+data:
+  value: 20
+```
+
+WHAT shows values read from the monitor. At 0%, the monitor uses its minimum
+brightness. Power and sleep are separate functions. Some monitor modes lock
+brightness or contrast. A dock, switch or adapter can block DDC/CI. If a
+control is missing, try a direct connection and **Rescan Monitors**.
+
+**Switching inputs may immediately hide this PC and cut off DDC/CI.** Keep
+the monitor's own input selector accessible. Check the selected input on the
+monitor before retrying a timed-out action. Layout recovery only restores the
+Windows arrangement. It cannot restore hardware settings.
+
+Controls become unavailable when WHAT cannot verify the monitor, a display
+change is pending, or permission is withdrawn. The same monitor ID keeps its
+entities when it returns. Older apps continue to provide their existing
+display layouts.
+
 ## Save a whole arrangement
 
 On the Sensors page, use **Manage Layouts** in the **DISPLAY LAYOUT** row:

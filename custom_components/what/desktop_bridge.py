@@ -15,7 +15,7 @@ from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.service import async_get_all_descriptions
 from yarl import URL
 
-from .desktop_catalog import ADVANCED, CONTROL, CONTROL_ALL_LIGHTS, PRESETS, DesktopCatalog, access_mode, current_id, view_all
+from .desktop_catalog import ADVANCED, CONTROL, CONTROL_ALL_LIGHTS, PRESETS, DesktopCatalog, access_mode, current_id, entity_attributes, view_all
 from .desktop_controls import DesktopError, validate_fields
 from .desktop_details import SnapshotUnavailable, detail, group_members
 from . import desktop_templates
@@ -91,8 +91,62 @@ class DesktopBridge:
         task.add_done_callback(self.tasks.discard)
         return task
 
-    async def _send(self, message, *, revision=None, group_binding=None):
-        queued_templates = self.send_lock.locked() and any("template_id" in row for row in message.get("rows", ()))
+    def _check_row(self, row):
+        # Registry and helper changes need not replace the pairing's options.
+        # Retain snapshot ordering, but never deliver a row that lost its grant.
+        if not row.get("domain") or row["domain"] == "action":
+            return row
+        try:
+            # An entity-name grant can predate the registry entry. Resolve by the
+            # original name, then reject both a rename and a replacement.
+            entity_id, entry = self.catalog.resolve({"entity_id": row["entity_id"]})
+            state = self.hass.states.get(entity_id)
+            identity_ok = entity_id == row["entity_id"] and (entry.id if entry else "") == row["registry_id"]
+            masked = (row["domain"] in ("text", "input_text") and state is not None
+                      and entity_attributes(row["domain"], state.attributes, entry).get("mode") == "password")
+            if identity_ok and not masked and (state is not None or not row.get("available")):
+                if "artwork" in row and self.catalog.shared_cover(state, entry) != row["artwork"]:
+                    return {key: value for key, value in row.items() if key != "artwork"}
+                return row
+        except DesktopError:
+            pass
+        return {"entity_id": row["entity_id"], "registry_id": row["registry_id"],
+                "state": "unavailable", "available": False, "actions": [], "attributes": {}}
+
+    def _check_search(self, message, sources):
+        # A menu can include entities outside the current page. Check only
+        # identities supporting returned rows and visible menu choices.
+        identities = {(r["entity_id"], r["registry_id"]) for r in message["rows"]}
+        identities.update(sources[("domain", d)] for d in message["domains"])
+        identities.update(sources[("area", a["id"])] for a in message["areas"])
+        current = {}
+        for entity_id, registry_id in identities:
+            if message.get("device_filter") and not self.catalog.belongs_to_device(entity_id, message["device_filter"]):
+                continue
+            try:
+                row = self.catalog.row({"entity_id": entity_id}, metadata_only=True)
+            except DesktopError:
+                continue
+            if row["entity_id"] == entity_id and row["registry_id"] == registry_id:
+                current[entity_id, registry_id] = row
+
+        # A subscription needs its original binding to clear a revoked value.
+        # Search may drop a stale result entirely, including its identifiers.
+        checked = []
+        for row in message["rows"]:
+            metadata = current.get((row["entity_id"], row["registry_id"]))
+            if metadata and all(row[key] == metadata[key] for key in ("name", "device", "area_id", "area")):
+                checked.append(self._check_row(row))
+        domains = {r["domain"] for r in current.values()}
+        areas = {(r["area_id"], r["area"][:128]) for r in current.values() if r["area_id"]}
+        message["domains"] = [d for d in message["domains"] if d in domains]
+        message["areas"] = [a for a in message["areas"] if (a["id"], a["name"]) in areas]
+        message["shared_total"] = max(0, message["shared_total"] - (len(identities) - len(current)))
+        dropped = len(message["rows"]) - len(checked)
+        message["total"] = max(0, min(message["shared_total"], message["total"] - dropped))
+        message["rows"] = checked
+
+    async def _send(self, message, *, revision=None, detail_source=None, menu_sources=None):
         async with self.send_lock:
             if self.closed:
                 return
@@ -101,22 +155,55 @@ class DesktopBridge:
                     return
                 message = {"type": "desktop_result", "id": message["id"], "ok": False,
                            "message": "Sharing changed. Request the current selection again."}
-            elif group_binding is not None and message.get("ok"):
-                # Membership, disabled entries and password modes can change while the
-                # socket is busy, independently of a change to this PC's grants.
+            elif detail_source is not None and message.get("ok"):
+                # A disabled source, changed image or new group membership can
+                # supersede the result while it waits for the socket.
+                binding, kind, entity_id, image_state, named_target = detail_source
                 try:
-                    message["data"] = group_members(self.catalog, group_binding)
+                    if self._detail_entity(binding, kind, named_target) != entity_id:
+                        raise DesktopError("The entity is unavailable.")
+                    if kind == "image" and self.hass.states.get(entity_id) is not image_state:
+                        raise DesktopError("The picture changed. Request the current image again.")
+                    if kind == "group":
+                        message["data"] = group_members(self.catalog, binding)
                 except DesktopError as err:
                     message = {"type": "desktop_result", "id": message["id"], "ok": False, "message": str(err)}
-            if queued_templates and message.get("rows"):
+            if any("template_id" in row for row in message.get("rows", ())):
                 if self.subscription_id != message.get("id"):
                     return
-                # A registry or password-mode change can occur while another frame is being sent.
-                sources = {desktop_templates.template_key(b["template"]): b for b in self.bindings if "template" in b}
-                message["rows"] = [self._safe_row(sources[row["template_id"]])
-                                   if row.get("available") and row.get("template_id") in sources else row
-                                   for row in message["rows"]]
+                # Render once with the current grants, after acquiring the socket.
+                # An unlocked asyncio.Lock may already have a waiter ahead of us.
+                sources = {desktop_templates.template_key(b["template"]): b["template"]
+                           for b in self.bindings if "template" in b}
+                for row in message["rows"]:
+                    if "template_id" not in row or "available" in row:
+                        continue  # Keep planning errors, including the watch limit.
+                    source = sources.get(row["template_id"])
+                    if source is None:
+                        row.update(available=False, message="The template is no longer selected.")
+                        continue
+                    try:
+                        row.update(available=True, state=desktop_templates.render(self.catalog, source))
+                    except DesktopError as err:
+                        row.update(available=False, message=str(err))
+            if menu_sources and message.get("ok"):
+                self._check_search(message, menu_sources)
+            elif message.get("rows"):
+                message["rows"] = [self._check_row(row) for row in message["rows"]]
             await self.ws.send_json(message)
+
+    def _named_target(self, msg):
+        # Imported YAML may specify only an entity name. A new device can
+        # acquire that name while a request waits. Keep the original grant
+        # lookup by name, including legacy selections that predate registration.
+        binding = msg.get("binding")
+        if msg.get("op") not in ("action", "detail") or not isinstance(binding, dict) or binding.get("registry_id"):
+            return None
+        name = binding.get("entity_id")
+        if not isinstance(name, str) or not 1 <= len(name) <= 256 or self.catalog.preset(name):
+            return None
+        item = er.async_get(self.hass).async_get(name)
+        return item.id if item else ""
 
     async def submit(self, msg):
         identifier = msg.get("id")
@@ -146,7 +233,10 @@ class DesktopBridge:
             if self.subscription_task is None or self.subscription_task.done():
                 self.subscription_task = self._track(self._apply_subscriptions())
             return
-        task = self._track(self._process(identifier, msg))
+        # Capture the grant before scheduling. Re-enabling a PC must never
+        # authorize a command queued under a previous grant.
+        task = self._track(self._process(identifier, msg, revision=self.catalog.entry.options,
+                                         named_target=self._named_target(msg)))
         if op in ("search", "detail"):
             self.cancelable[identifier] = task
             task.add_done_callback(lambda done: self.cancelable.pop(identifier, None))
@@ -160,20 +250,34 @@ class DesktopBridge:
         finally:
             self.subscription_task = None
 
-    async def _process(self, identifier, msg):
+    async def _process(self, identifier, msg, *, revision=None, named_target=None):
         reply = {"type": "desktop_result", "id": identifier}
         extra_rows = []
-        group_binding = None
-        revision = self.catalog.entry.options
+        detail_source = None
+        menu_sources = None
+        if revision is None:
+            revision = self.catalog.entry.options
+            named_target = self._named_target(msg)
         try:
             async with asyncio.timeout(15):
                 op = msg.get("op")
+                # This optional value only rejects a mismatch. Never resolve
+                # a name through it or treat it as a permission.
+                if named_target is not None and msg.get("expected_registry_id", named_target) != named_target:
+                    raise DesktopError("The target changed. Check the entity before trying again.")
                 if op in ("search", "subscribe", "action"):
                     await self._refresh_scripts(revision)
                 if op == "search":
+                    menu_sources = {}
+                    filters = {}
+                    if "device_id" in msg:
+                        filters["device_id"] = msg["device_id"]
+                    if msg.get("continuous") is True:
+                        filters["continuous"] = True
                     data = await self.catalog.search(msg.get("query", ""), msg.get("kind", ""),
                                                      msg.get("offset", 0), msg.get("limit", 25),
-                                                     msg.get("area", ""), msg.get("domain", ""))
+                                                     msg.get("area", ""), msg.get("domain", ""), menu_sources,
+                                                     **filters)
                     # Keep at least the first matching row when sizing the browse menus.
                     first_size = len(json.dumps(data["rows"][0])) + 2 if data["rows"] else 0
                     row_budget = 480_000
@@ -202,17 +306,16 @@ class DesktopBridge:
                     if identifier in self.action_ids or len(self.action_ids) >= 65536:
                         raise DesktopError("Action already submitted or session limit reached.")
                     self.action_ids.add(identifier)
-                    data = await self._action(msg)
+                    data = await self._action(msg, revision, named_target)
                 elif op == "detail":
                     kind = msg.get("kind")
-                    entity_id = self._detail_entity(msg.get("binding"), kind)
+                    entity_id = self._detail_entity(msg.get("binding"), kind, named_target)
+                    image_state = self.hass.states.get(entity_id) if kind == "image" else None
+                    detail_source = (msg["binding"], kind, entity_id, image_state, named_target)
                     if kind == "group":
-                        group_binding = msg["binding"]
                         data = {}
                     else:
                         data = {"data": await detail(self.hass, entity_id, kind, msg.get("prefer_stream") is True)}
-                    if self._detail_entity(msg["binding"], kind) != entity_id:
-                        raise DesktopError("The entity is unavailable.")
                 else:
                     raise DesktopError("Unsupported Desktop operation.")
                 reply.update(ok=True, **data)
@@ -234,7 +337,7 @@ class DesktopBridge:
             reply = {"type": "desktop_result", "id": identifier, "ok": False,
                      "message": "Home Assistant could not complete the request. Check the entity and action settings."}
         try:
-            await self._send(reply, revision=revision, group_binding=group_binding)
+            await self._send(reply, revision=revision, detail_source=detail_source, menu_sources=menu_sources)
             for chunk in extra_rows:
                 if not reply.get("ok") or self.subscription_id != identifier:
                     break
@@ -281,9 +384,13 @@ class DesktopBridge:
                     self.catalog.descriptions = descriptions
                     self._script_options = revision
 
-    async def _action(self, msg):
+    async def _action(self, msg, revision, named_target):
+        if self.closed or self.catalog.entry.options is not revision:
+            raise DesktopError("Sharing changed. Review the action before trying again.")
         binding = msg.get("binding")
         row = self.catalog.row(binding)
+        if named_target is not None and row["registry_id"] != named_target:
+            raise DesktopError("The target changed. Check the entity before trying again.")
         if not row["available"]:
             raise DesktopError("The entity or action is unavailable.")
         requested, data = msg.get("action"), msg.get("data", {})
@@ -297,7 +404,8 @@ class DesktopBridge:
             preset = self.catalog.preset(row["entity_id"])
             if configured := preset.get("device_action"):
                 config = await device_action.async_validate_action_config(self.hass, configured)
-                if self.catalog.preset(row["entity_id"]) != preset:
+                if (self.closed or self.catalog.entry.options is not revision
+                        or self.catalog.preset(row["entity_id"]) != preset):
                     raise DesktopError("The saved action changed.")
                 await device_action.async_call_action_from_config(self.hass, config, {}, Context())
                 return {"message": "Device action accepted by Home Assistant."}
@@ -339,10 +447,12 @@ class DesktopBridge:
         self.dirty.clear()
         self.reindex = False
 
-    def _detail_entity(self, binding, kind):
-        # Re-read the live grant before and after awaiting a detail request.
+    def _detail_entity(self, binding, kind, named_target):
+        # Re-read the live grant before the lookup and immediately before delivery.
         entity_id, _ = self.catalog.resolve(binding)
         row = self.catalog.row(binding)
+        if named_target is not None and row["registry_id"] != named_target:
+            raise DesktopError("The target changed. Request the details again.")
         if not row["available"] and not (
             kind == "history" and row["domain"] in {"sensor", "number", "input_number", "counter"}
         ):
@@ -351,21 +461,19 @@ class DesktopBridge:
 
     def _safe_row(self, binding):
         if "template" in binding:
-            source = binding["template"]
-            key = desktop_templates.template_key(source)
-            try:
-                return {"template_id": key, "available": True, "state": desktop_templates.render(self.catalog, source)}
-            except DesktopError as err:
-                return {"template_id": key, "available": False, "message": str(err)}
+            # Only queue the key. The text may become private before delivery.
+            return {"template_id": desktop_templates.template_key(binding["template"])}
         try:
             row = self.catalog.row(binding, include_capabilities=True)
             if binding.get("prefer_local") and row.get("local_reading_id"):
                 row.pop("state", None)
             return row
         except ValueError:
-            # Echo only a binding the PC supplied. Do not reveal revoked entities.
-            return {**{k: v for k, v in binding.items() if k in ("registry_id", "entity_id")},
-                    "state": "unavailable", "available": False, "actions": [], "attributes": {}}
+            # Echo only the identity of the failed watch. A deleted registry
+            # entry's old name may now resolve to another watched entity.
+            key = "registry_id" if binding.get("registry_id") else "entity_id"
+            identity = {key: binding[key]} if key in binding else {}
+            return {**identity, "state": "unavailable", "available": False, "actions": [], "attributes": {}}
 
     def _subscribe(self, identifier, bindings):
         if not isinstance(bindings, list) or len(bindings) > 128:
@@ -500,7 +608,7 @@ class DesktopBridge:
                 row.update(available=False, state="unavailable", actions=[], attributes={}, message=message)
                 row_size = len(json.dumps(row).encode()) + 2
             if "template_id" in row:
-                # A queued template is evaluated again under the send lock.
+                # Reserve space for up to 1024 escaped characters at delivery.
                 row_size = max(row_size, 13_000)
             if chunk and size + row_size > budget:
                 yield chunk
@@ -545,7 +653,8 @@ class DesktopBridge:
             for chunk in self._chunks(rows):
                 if identifier != self.subscription_id or self.closed:
                     return
-                await self._send({"type": "desktop_states", "id": identifier, "rows": chunk}, revision=revision)
+                await self._send({"type": "desktop_states", "id": identifier, "rows": chunk},
+                                 revision=revision)
         except Exception as err:
             _LOGGER.debug("WHAT Desktop state updates stopped (%s)", type(err).__name__)
         finally:

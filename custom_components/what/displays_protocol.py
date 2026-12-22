@@ -5,7 +5,31 @@ import math
 import re
 
 
-
+def _validate_ddc(settings, fail):
+    """Accept only monitor-reported ranges and an unambiguous input mapping."""
+    if not isinstance(settings, dict):
+        fail()
+    for feature in ("brightness", "contrast"):
+        if feature in settings and (type(settings[feature]) is not int or not 0 <= settings[feature] <= 100):
+            fail()
+    if "input" not in settings and "inputs" not in settings:
+        return
+    current = settings.get("input")
+    inputs = settings.get("inputs")
+    if type(current) is not int or not isinstance(inputs, list) or not 2 <= len(inputs) <= 32:
+        fail()
+    codes = set()
+    for item in inputs:
+        if not isinstance(item, dict):
+            fail()
+        value, label = item.get("value"), item.get("label")
+        if type(value) is not int or not 1 <= value <= 255 or value in codes:
+            fail()
+        if not isinstance(label, str) or not label.strip() or len(label) > 128 or not label.isprintable():
+            fail()
+        codes.add(value)
+    if current not in codes:
+        fail()
 
 
 def validate_displays(data, error):
@@ -24,8 +48,9 @@ def validate_displays(data, error):
     if not isinstance(data.get("status"), str) or len(data["status"]) > 2048:
         fail()
 
-    if "layout_editor" in data and type(data["layout_editor"]) is not bool:
-        fail()
+    for key in ("layout_editor", "ddc_enabled", "ddc_control_enabled", "ddc_busy"):
+        if key in data and type(data[key]) is not bool:
+            fail()
 
     monitors, layouts = data.get("monitors"), data.get("layouts")
 
@@ -83,6 +108,9 @@ def validate_displays(data, error):
             or not 0 <= m["refresh"] <= 10000
         ):
             fail()
+
+        if "ddc" in m:
+            _validate_ddc(m["ddc"], fail)
 
         modes = m.get("modes", [])
 
