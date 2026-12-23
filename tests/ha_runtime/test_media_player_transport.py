@@ -9,7 +9,9 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 pytest.importorskip("homeassistant")
+from homeassistant.components.media_player import MediaPlayerEntityFeature as Feature
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError, ServiceNotSupported
 from homeassistant import loader
 from homeassistant.auth import auth_manager_from_config
 from homeassistant.config_entries import ConfigEntry, ConfigEntries, ConfigEntryState
@@ -128,9 +130,10 @@ async def test_media_transport_services_send_matching_pc_commands(tmp_path, unus
             entry.runtime_data._accept(await incoming(without_seek))
             await hass.async_block_till_done()
             reduced = _media_player_state(hass).attributes["supported_features"]
-            assert reduced != features
+            assert reduced & Feature.SEEK == 0
+            assert reduced == features ^ Feature.SEEK
             count = len(sent)
-            with pytest.raises(Exception):
+            with pytest.raises(ServiceNotSupported):
                 await hass.services.async_call(
                     "media_player", "media_seek",
                     {"entity_id": player.entity_id, "seek_position": 5.0}, blocking=True)
@@ -142,12 +145,14 @@ async def test_media_transport_services_send_matching_pc_commands(tmp_path, unus
             entry.runtime_data._accept(await incoming(denied))
             await hass.async_block_till_done()
             assert _media_player_state(hass).state == "unavailable"
-            try:
-                await hass.services.async_call(
-                    "media_player", "media_play",
-                    {"entity_id": player.entity_id}, blocking=True)
-            except Exception:
-                pass
+            # Home Assistant drops unavailable entities from service calls, so
+            # the permission gate itself must raise on the entity.
+            entity = hass.data["entity_components"]["media_player"].get_entity(player.entity_id)
+            with pytest.raises(HomeAssistantError, match="Enable this remote control"):
+                await entity.async_media_play()
+            await hass.services.async_call(
+                "media_player", "media_play",
+                {"entity_id": player.entity_id}, blocking=True)
             assert len(sent) == count
     finally:
         await hass.async_stop()
