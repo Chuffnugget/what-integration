@@ -146,7 +146,7 @@ async def test_mqtt_only_start_retries_readiness_and_unsubscribes_on_unload(flow
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("start_offline", [False, True], ids=["online-start", "offline-start"])
-async def test_platforms_reconnect_reload_and_unload(tmp_path, start_offline, caplog, unused_tcp_port):
+async def test_platforms_reconnect_reload_and_unload(tmp_path, start_offline, caplog, unused_tcp_port, monkeypatch):
     start_with_alternate = start_offline
     root = Path(__file__).resolve().parents[2]
     shutil.copytree(root / "custom_components", tmp_path / "custom_components", ignore=shutil.ignore_patterns("__pycache__"))
@@ -163,8 +163,7 @@ async def test_platforms_reconnect_reload_and_unload(tmp_path, start_offline, ca
                         data={"host": "127.0.0.1", "port": 1, "token": "a" * 64, "fingerprint": "00" * 32},
                         options={"remote_enabled": start_offline}, source="user", discovery_keys=MappingProxyType({}), subentries_data=[])
     # Only the PC is simulated; entities, registries, services and lifecycle are HA's.
-    import sys
-    sys.path.insert(0, str(root / "tests"))
+    monkeypatch.syspath_prepend(str(root / "tests"))
     from test_protocol import SNAPSHOT, APP, CONNECTION, CONNECTION_CONFIG, VOICEMEETER, VM_SOLO, VM_EQ, lighting_snapshot
     from test_commands import controls
     from test_beacn import STATE

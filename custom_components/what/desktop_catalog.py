@@ -152,8 +152,13 @@ class _SearchOrder:
     sources: dict
 
 
+class SearchChanged(DesktopError):
+    """A page changed while the asynchronous search was collecting names."""
+
+
 class DesktopCatalog:
-    def __init__(self, hass, entry):
+    def __init__(self, hass, entry, *, permissions=None):
+        self._permission_source = permissions
         self.hass = hass
         self.entry = entry
         self.descriptions = {}
@@ -161,10 +166,14 @@ class DesktopCatalog:
         self._order: _SearchOrder | None = None
         self._view = self._control = frozenset()
 
+    @property
+    def permissions(self):
+        """Stable options snapshot across in-place updates of standby routes."""
+        return self._permission_source() if self._permission_source else self.entry.options
+
     def grants(self):
-        # ConfigEntry replaces this immutable mapping whenever options change.
         # Search across thousands of entities builds the sets once per revision.
-        options = self.entry.options
+        options = self.permissions
         if self._permissions is not options:
             self._order = None
             self._permissions = options
@@ -286,7 +295,9 @@ class DesktopCatalog:
         public = DOMAIN_ATTRIBUTES.get(domain, PUBLIC_ATTRIBUTES)
         masked = domain in {"text", "input_text"} and attrs.get("mode") == "password"
         actions = []
-        extra = {}
+        # An entity filter matches an actual 'unavailable' state. A saved
+        # registry entry without a state must not keep the card visible.
+        extra = {"state_present": False} if state is None else {}
         if (domain == "sensor" and item and item.platform == "what"
                 and item.unique_id.endswith("_windows_displays_arrangement")
                 and state and state.state not in ("unknown", "unavailable")):
@@ -360,6 +371,10 @@ class DesktopCatalog:
         item = er.async_get(self.hass).async_get(entity_id)
         return item is not None and item.device_id == device_id
 
+    def discard_search_order(self):
+        """Force the next scroll request to resolve positions from the current registry."""
+        self._order = None
+
     def _scroll_page(self, order, offset, limit, menu_sources, matches):
         page = []
         for entity_id, registry_id in order.identities[offset:offset + limit]:
@@ -389,7 +404,7 @@ class DesktopCatalog:
             raise DesktopError("Invalid search domain.")
         if not isinstance(device_id, str) or (device_id and not re.fullmatch(r"[0-9a-f]{32}", device_id)):
             raise DesktopError("Invalid device filter.")
-        revision = self.entry.options
+        revision = self.permissions
         query = query.casefold().strip()
         # Treat separators in entity IDs and natural-language searches alike.
         terms = re.findall(r"[^\W_]+", query) or ([query] if query else [])
@@ -427,7 +442,7 @@ class DesktopCatalog:
         for index, entity_id in enumerate(candidates):
             if index and index % 64 == 0:
                 await asyncio.sleep(0)
-                if self.entry.options is not revision:
+                if self.permissions is not revision:
                     raise DesktopError("Sharing changed. Search again.")
             # Narrow the same set of candidates before building any menus.
             # The usual permission and identity checks in row() still apply.
@@ -464,18 +479,27 @@ class DesktopCatalog:
         areas = sorted(shared_areas.items(), key=lambda item: (item[1].casefold(), item[0]))
         area_choices = [{"id": key, "name": name[:128]} for key, name in areas[:128]]
         domain_choices = sorted(domains)
-        if scrolling and len(rows) > limit and self.entry.options is revision:
+        if scrolling and len(rows) > limit and self.permissions is revision:
             self._order = _SearchOrder(signature, revision, monotonic() + 30,
                 [(entity, registry) for _, _, entity, registry in rows], shared_total,
                 domain_choices.copy(), [dict(a) for a in area_choices], menu_sources.copy())
+        selected = rows[offset:page_end]
         page = []
-        for _, _, entity_id, registry_id in rows[offset:page_end]:
+        for _, name, entity_id, registry_id in selected:
             try:
                 row = self.row({"entity_id": entity_id})
-                if row["registry_id"] == registry_id:
-                    page.append(row)
+                if row["registry_id"] != registry_id:
+                    continue
+                if continuous is True and (row["entity_id"] != entity_id
+                                           or row["name"].casefold() != name or not matches(row)):
+                    continue
+                page.append(row)
             except DesktopError:
                 continue
+        # The scan yields between batches. Detect lost or reordered results
+        # before the transport trims a valid page to fit its byte budget.
+        if continuous is True and len(page) != len(selected):
+            raise SearchChanged
         return {**({"device_filter": device_id} if device_id else {}),
                 "rows": page, "total": total, "shared_total": shared_total,
                 "view_mode": "all" if view_all(revision) else "selected", "domains": domain_choices,

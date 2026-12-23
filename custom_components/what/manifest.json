@@ -5,7 +5,8 @@
     "camera",
     "device_automation",
     "mqtt",
-    "recorder"
+    "recorder",
+    "stream"
   ],
   "codeowners": [
     "@Chuffnugget"
@@ -20,7 +21,7 @@
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/Chuffnugget/what-integration/issues",
   "requirements": [],
-  "version": "0.0.9",
+  "version": "0.0.12",
   "zeroconf": [
     "_what._tcp.local."
   ]

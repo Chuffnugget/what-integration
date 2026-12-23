@@ -15,24 +15,30 @@ from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.service import async_get_all_descriptions
 from yarl import URL
 
-from .desktop_catalog import ADVANCED, CONTROL, CONTROL_ALL_LIGHTS, PRESETS, DesktopCatalog, access_mode, current_id, entity_attributes, view_all
+from .desktop_catalog import ADVANCED, CONTROL, CONTROL_ALL_LIGHTS, PRESETS, DesktopCatalog, SearchChanged, access_mode, current_id, entity_attributes, view_all
 from .desktop_controls import DesktopError, validate_fields
 from .desktop_details import SnapshotUnavailable, detail, group_members
+from .desktop_video import CameraPush
 from . import desktop_templates
 
 _LOGGER = logging.getLogger(__name__)
 REQUEST_ID = re.compile(r"[a-f0-9]{32}")
+MAX_CAMERAS = 2
 
 
 class DesktopBridge:
     """One authenticated, selected route. No state or pending work crosses PCs."""
 
-    def __init__(self, hass, entry, ws, *, remote=False):
+    def __init__(self, hass, entry, ws, *, remote=False, permissions=None):
         self.hass, self.ws = hass, ws
         self.remote = remote
-        self.catalog = DesktopCatalog(hass, entry)
+        self.catalog = DesktopCatalog(hass, entry, permissions=permissions)
         self.tasks = set()
         self.cancelable = {}
+        # A tile can be replaced as soon as it is cancelled. Hold its provider
+        # slot until the reader has actually exited, even during slow RTSP close.
+        self.cameras: dict[str, CameraPush] = {}
+        self.camera_slots = asyncio.BoundedSemaphore(MAX_CAMERAS)
         self.bindings = []
         self.watched_bindings = {}
         self.local_entities = set()
@@ -60,8 +66,10 @@ class DesktopBridge:
 
     async def start(self):
         ready = {"type": "desktop_ready", "widget_templates": True}
+        if not self.remote:
+            ready["camera_stream"] = True
         try:
-            options = self.catalog.entry.options
+            options = self.catalog.permissions
             mode = access_mode(options)
             if (view_all(options) or self.catalog.grants()[0]
                     or (mode == "selected" and options.get(CONTROL_ALL_LIGHTS) is True)
@@ -81,9 +89,15 @@ class DesktopBridge:
         self._script_listeners.clear()
         tasks = list(self.tasks)
         for task in tasks:
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        # gather() can return for an already-finished reader before the
+        # event loop runs its completion callback.
+        self.cameras.clear()
+        self.cancelable.clear()
+        self.tasks.clear()
 
     def _track(self, coro):
         task = self.hass.async_create_task(coro)
@@ -105,6 +119,8 @@ class DesktopBridge:
             masked = (row["domain"] in ("text", "input_text") and state is not None
                       and entity_attributes(row["domain"], state.attributes, entry).get("mode") == "password")
             if identity_ok and not masked and (state is not None or not row.get("available")):
+                if state is None and row.get("state_present") is not False:
+                    row = {**row, "state_present": False}
                 if "artwork" in row and self.catalog.shared_cover(state, entry) != row["artwork"]:
                     return {key: value for key, value in row.items() if key != "artwork"}
                 return row
@@ -112,6 +128,13 @@ class DesktopBridge:
             pass
         return {"entity_id": row["entity_id"], "registry_id": row["registry_id"],
                 "state": "unavailable", "available": False, "actions": [], "attributes": {}}
+
+    def _retry_search(self, identifier):
+        # The picker retries busy responses at the same offset. An empty
+        # success would look like the end of a still-populated list.
+        self.catalog.discard_search_order()
+        return {"type": "desktop_result", "id": identifier, "ok": False,
+                "code": "busy", "message": "Entities changed. Try loading this list again."}
 
     def _check_search(self, message, sources):
         # A menu can include entities outside the current page. Check only
@@ -146,11 +169,11 @@ class DesktopBridge:
         message["total"] = max(0, min(message["shared_total"], message["total"] - dropped))
         message["rows"] = checked
 
-    async def _send(self, message, *, revision=None, detail_source=None, menu_sources=None):
+    async def _send(self, message, *, revision=None, detail_source=None, menu_sources=None, scroll_offset=None):
         async with self.send_lock:
             if self.closed:
                 return
-            if revision is not None and self.catalog.entry.options is not revision:
+            if revision is not None and self.catalog.permissions is not revision:
                 if message["type"] != "desktop_result":
                     return
                 message = {"type": "desktop_result", "id": message["id"], "ok": False,
@@ -187,7 +210,13 @@ class DesktopBridge:
                     except DesktopError as err:
                         row.update(available=False, message=str(err))
             if menu_sources and message.get("ok"):
+                count = len(message["rows"])
+                choices = len(message["domains"]) + len(message["areas"])
                 self._check_search(message, menu_sources)
+                if scroll_offset is not None and (
+                        len(message["rows"]) != count or (not count and scroll_offset < message["total"])
+                        or len(message["domains"]) + len(message["areas"]) != choices):
+                    message = self._retry_search(message["id"])
             elif message.get("rows"):
                 message["rows"] = [self._check_row(row) for row in message["rows"]]
             await self.ws.send_json(message)
@@ -197,7 +226,7 @@ class DesktopBridge:
         # acquire that name while a request waits. Keep the original grant
         # lookup by name, including legacy selections that predate registration.
         binding = msg.get("binding")
-        if msg.get("op") not in ("action", "detail") or not isinstance(binding, dict) or binding.get("registry_id"):
+        if msg.get("op") not in ("action", "detail", "camera_open") or not isinstance(binding, dict) or binding.get("registry_id"):
             return None
         name = binding.get("entity_id")
         if not isinstance(name, str) or not 1 <= len(name) <= 256 or self.catalog.preset(name):
@@ -209,12 +238,19 @@ class DesktopBridge:
         identifier = msg.get("id")
         if self.closed or not isinstance(identifier, str) or not REQUEST_ID.fullmatch(identifier):
             return
+        op = msg.get("op")
+        if op == "camera_ack":
+            # No reply or task allocation. Credits cannot start a camera or
+            # consume the request budget needed for controls and navigation.
+            target = msg.get("target")
+            if isinstance(target, str) and (camera := self.cameras.get(target)):
+                camera.ack(msg.get("seq"))
+            return
         now = self.hass.loop.time()
         while self.recent and self.recent[0] <= now - 1:
             self.recent.popleft()
         if identifier in self.cancelable:
             return
-        op = msg.get("op")
         if op == "cancel":
             await self._process(identifier, msg)
             return
@@ -226,6 +262,24 @@ class DesktopBridge:
             await self._send({"type": "desktop_result", "id": identifier, "ok": False, "code": "busy", "message": message})
             return
         self.recent.append(now)
+        if op == "camera_open":
+            if self.remote or len(self.cameras) >= MAX_CAMERAS:
+                await self._send({"type": "desktop_result", "id": identifier, "ok": False,
+                                  "code": "stream_unavailable", "message": "Live video is unavailable on this connection."})
+                return
+            camera = CameraPush(self, msg, self._named_target(msg))
+            self.cameras[identifier] = camera
+            task = self.hass.async_create_background_task(camera.run(), "WHAT Desktop camera")
+            self.tasks.add(task)
+            self.cancelable[identifier] = task
+
+            def finished(done):
+                self.tasks.discard(done)
+                self.cancelable.pop(identifier, None)
+                self.cameras.pop(identifier, None)
+
+            task.add_done_callback(finished)
+            return
         if op == "subscribe":
             self.latest_subscription = identifier
             # Keep the newest desired watch set even when all ordinary reads are busy.
@@ -235,7 +289,7 @@ class DesktopBridge:
             return
         # Capture the grant before scheduling. Re-enabling a PC must never
         # authorize a command queued under a previous grant.
-        task = self._track(self._process(identifier, msg, revision=self.catalog.entry.options,
+        task = self._track(self._process(identifier, msg, revision=self.catalog.permissions,
                                          named_target=self._named_target(msg)))
         if op in ("search", "detail"):
             self.cancelable[identifier] = task
@@ -256,7 +310,7 @@ class DesktopBridge:
         detail_source = None
         menu_sources = None
         if revision is None:
-            revision = self.catalog.entry.options
+            revision = self.catalog.permissions
             named_target = self._named_target(msg)
         try:
             async with asyncio.timeout(15):
@@ -293,7 +347,9 @@ class DesktopBridge:
                     target = msg.get("target")
                     task = self.cancelable.get(target) if isinstance(target, str) else None
                     if task:
-                        task.cancel()
+                        self.cameras.pop(target, None)
+                        if not task.cancelling():
+                            task.cancel()
                     data = {}
                 elif op == "subscribe":
                     if self.latest_subscription and self.latest_subscription != identifier:
@@ -321,6 +377,8 @@ class DesktopBridge:
                 reply.update(ok=True, **data)
                 if len(json.dumps(reply).encode()) > 500_000:
                     raise DesktopError("This selection is too large. Choose fewer entities.")
+        except SearchChanged:
+            reply = self._retry_search(identifier)
         except DesktopError as err:
             reply = {"type": "desktop_result", "id": identifier, "ok": False, "message": str(err)[:256]}
             if isinstance(err, SnapshotUnavailable):
@@ -337,7 +395,9 @@ class DesktopBridge:
             reply = {"type": "desktop_result", "id": identifier, "ok": False,
                      "message": "Home Assistant could not complete the request. Check the entity and action settings."}
         try:
-            await self._send(reply, revision=revision, detail_source=detail_source, menu_sources=menu_sources)
+            scroll_offset = msg.get("offset", 0) if msg.get("continuous") is True else None
+            await self._send(reply, revision=revision, detail_source=detail_source, menu_sources=menu_sources,
+                             scroll_offset=scroll_offset)
             for chunk in extra_rows:
                 if not reply.get("ok") or self.subscription_id != identifier:
                     break
@@ -368,7 +428,7 @@ class DesktopBridge:
             return
         async with self._script_lock:
             while self._script_options is not revision:
-                if self.closed or self.catalog.entry.options is not revision:
+                if self.closed or self.catalog.permissions is not revision:
                     raise DesktopError("Sharing changed. Request the current selection again.")
                 version = self._script_revision
                 mode = access_mode(revision)
@@ -380,12 +440,12 @@ class DesktopBridge:
                                                   for event in ("service_registered", "service_removed")]
                     if self.hass.services.has_service("script", "turn_on"):
                         descriptions = await async_get_all_descriptions(self.hass)
-                if version == self._script_revision and self.catalog.entry.options is revision and not self.closed:
+                if version == self._script_revision and self.catalog.permissions is revision and not self.closed:
                     self.catalog.descriptions = descriptions
                     self._script_options = revision
 
     async def _action(self, msg, revision, named_target):
-        if self.closed or self.catalog.entry.options is not revision:
+        if self.closed or self.catalog.permissions is not revision:
             raise DesktopError("Sharing changed. Review the action before trying again.")
         binding = msg.get("binding")
         row = self.catalog.row(binding)
@@ -404,7 +464,7 @@ class DesktopBridge:
             preset = self.catalog.preset(row["entity_id"])
             if configured := preset.get("device_action"):
                 config = await device_action.async_validate_action_config(self.hass, configured)
-                if (self.closed or self.catalog.entry.options is not revision
+                if (self.closed or self.catalog.permissions is not revision
                         or self.catalog.preset(row["entity_id"]) != preset):
                     raise DesktopError("The saved action changed.")
                 await device_action.async_call_action_from_config(self.hass, config, {}, Context())
@@ -557,7 +617,7 @@ class DesktopBridge:
                 deps = desktop_templates.dependencies(binding["template"])
                 if len(watched.keys() | set(deps)) > 128:
                     raise DesktopError("Widget templates and readings can watch up to 128 entities per home.")
-                if not view_all(self.catalog.entry.options):
+                if not view_all(self.catalog.permissions):
                     items = [self.catalog.resolve({"entity_id": entity_id}, include_disabled=True, allow_missing_state=True)[1]
                              for entity_id in deps]
                     if any(item and item.disabled_by is not None for item in items):
@@ -635,7 +695,7 @@ class DesktopBridge:
         try:
             if identifier != self.subscription_id:
                 return
-            revision = self.catalog.entry.options
+            revision = self.catalog.permissions
             changed, self.dirty = self.dirty, set()
             if self.reindex or any(key.startswith("script.") for key in changed):
                 async with asyncio.timeout(15):

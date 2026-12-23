@@ -124,8 +124,11 @@ Assistant device exposes these controls:
 
 Unavailable control entities mean the PC is disconnected, the corresponding
 permission is off, or the Windows feature is unsupported. Turning off the
-Windows module blocks all commands. Media control permission also shares its
-playback/volume state independently of individual sensor-selection checkboxes.
+Windows module blocks all commands. With media control enabled, the player can
+receive playback state and supported buttons on Local without separate sensor
+entities. Saved routes also apply to the player. If buttons are missing on a
+Cloud connection, check the Cloud setting in WHAT under **Sensors** for each
+supported action, such as **Play supported** and **Pause supported**.
 
 Sleep/reboot/shutdown/hibernate acknowledge acceptance before the PC disconnects;
 acceptance is not confirmation that Windows completed the operation. Local

@@ -5,7 +5,6 @@ import copy
 import hashlib
 import io
 import shutil
-import sys
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from uuid import uuid4
@@ -57,7 +56,7 @@ def _media_player_state(hass):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("initial_cover", [True, False], ids=["first-frame", "later-cover"])
 async def test_media_player_entity_picture_tracks_the_album_art(
-    tmp_path, unused_tcp_port, initial_cover
+    tmp_path, unused_tcp_port, initial_cover, monkeypatch
 ):
     root = Path(__file__).resolve().parents[2]
     shutil.copytree(root / "custom_components", tmp_path / "custom_components",
@@ -76,7 +75,7 @@ async def test_media_player_entity_picture_tracks_the_album_art(
         data={"host": "127.0.0.1", "port": 1, "token": "a" * 64, "fingerprint": "00" * 32},
         options={"remote_enabled": False}, source="user",
         discovery_keys=MappingProxyType({}), subentries_data=[])
-    sys.path.insert(0, str(root / "tests"))
+    monkeypatch.syspath_prepend(str(root / "tests"))
     from test_protocol import SNAPSHOT, APP, MARKERS_ONLY
 
     frame = copy.deepcopy(SNAPSHOT | {"device_id": "art-pc", "app": APP})

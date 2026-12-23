@@ -30,6 +30,7 @@ class WhatCoordinator(DataUpdateCoordinator[dict]):
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry):
         super().__init__(hass, _LOGGER, name=DOMAIN, config_entry=entry)
         self.entry = entry
+        self._grant_options = self._route_options = entry.options
         self._applied_options = dict(entry.options)
         self._applied_entry_data = dict(entry.data)
         self._connection_revision = ""
@@ -340,7 +341,12 @@ class WhatCoordinator(DataUpdateCoordinator[dict]):
         self._applied_options = options
         self._applied_entry_data = data
         if options != self.entry.options or data != self.entry.data:
+            # Only this synchronous route-only update may preserve a Desktop
+            # revision. A grant edit (even revoke then restore) gets a new
+            # identity, including when it happened before this route switch.
+            grants = self._desktop_permissions()
             self.hass.config_entries.async_update_entry(self.entry, options=options, data=data)
+            self._grant_options, self._route_options = grants, self.entry.options
         if self._task is not None:
             self._start_route_watchers(retry_mqtt=changed)
 
@@ -470,10 +476,15 @@ class WhatCoordinator(DataUpdateCoordinator[dict]):
         client.desktop_factory = self._desktop_session
         return client
 
+    def _desktop_permissions(self):
+        options = self.entry.options
+        return self._grant_options if options is self._route_options else options
+
     def _desktop_session(self, socket):
         from .desktop_bridge import DesktopBridge
 
-        return DesktopBridge(self.hass, self.entry, socket, remote=self.transport != "local")
+        return DesktopBridge(self.hass, self.entry, socket, remote=self.transport != "local",
+                             permissions=self._desktop_permissions)
 
     def _entity_capacity(self) -> tuple[int, int] | None:
         """Read Core's indexed count for this PC across all entity platforms."""

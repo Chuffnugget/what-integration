@@ -1,7 +1,7 @@
 """Transport controls on the Windows media player entity reach the PC as commands."""
 import asyncio
 import copy
-import sys
+import shutil
 from pathlib import Path
 from types import MappingProxyType
 from unittest.mock import AsyncMock, patch
@@ -47,9 +47,10 @@ def _media_player_state(hass):
 
 
 @pytest.mark.asyncio
-async def test_media_transport_services_send_matching_pc_commands(tmp_path, unused_tcp_port):
+async def test_media_transport_services_send_matching_pc_commands(tmp_path, unused_tcp_port, monkeypatch):
     root = Path(__file__).resolve().parents[2]
-    import shutil
+    monkeypatch.syspath_prepend(str(root / "tests"))
+    from test_protocol import SNAPSHOT, APP
 
     shutil.copytree(root / "custom_components", tmp_path / "custom_components",
                     ignore=shutil.ignore_patterns("__pycache__"))
@@ -67,9 +68,6 @@ async def test_media_transport_services_send_matching_pc_commands(tmp_path, unus
         data={"host": "127.0.0.1", "port": 1, "token": "a" * 64, "fingerprint": "00" * 32},
         options={"remote_enabled": False}, source="user",
         discovery_keys=MappingProxyType({}), subentries_data=[])
-    sys.path.insert(0, str(root / "tests"))
-    from test_protocol import SNAPSHOT, APP
-
     frame = copy.deepcopy(SNAPSHOT | {"device_id": "media-pc", "app": APP})
     frame["controls"] = {
         "version": 1, "permissions": {"media": True}, "power": {},
@@ -138,6 +136,23 @@ async def test_media_transport_services_send_matching_pc_commands(tmp_path, unus
                     "media_player", "media_seek",
                     {"entity_id": player.entity_id, "seek_position": 5.0}, blocking=True)
             assert len(sent) == count
+
+            # Changing routes can withhold all flags without revoking volume control.
+            restricted = copy.deepcopy(frame)
+            for key in CAPABILITIES:
+                del restricted["controls"]["values"][key]
+            restricted["controls"]["values"]["win_media_can_play"] = False
+            entry.runtime_data._accept(await incoming(restricted))
+            await hass.async_block_till_done()
+            volume_only = Feature.VOLUME_SET | Feature.VOLUME_MUTE | Feature.VOLUME_STEP
+            assert _media_player_state(hass).attributes["supported_features"] == volume_only
+            with pytest.raises(ServiceNotSupported):
+                await hass.services.async_call(
+                    "media_player", "media_play", {"entity_id": player.entity_id}, blocking=True)
+            assert len(sent) == count
+            entry.runtime_data._accept(await incoming(frame))
+            await hass.async_block_till_done()
+            assert _media_player_state(hass).attributes["supported_features"] == features
 
             # Commands never leave while the PC has the media permission off.
             denied = copy.deepcopy(frame)

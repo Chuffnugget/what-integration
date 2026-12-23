@@ -43,7 +43,9 @@ async def flow_hass(tmp_path):
         try:
             yield hass
         finally:
-            await hass.async_stop()
+            # This fixture never starts HA. Still run its shutdown hooks so
+            # shared HTTP sessions and connectors close with the test loop.
+            await hass.async_stop(force=True)
 
 
 @pytest_asyncio.fixture

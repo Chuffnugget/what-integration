@@ -253,9 +253,13 @@ Replies are separate from telemetry and do not advance its sequence number.
 Snapshot/delta envelopes include `controls` with version 1, five boolean
 `permissions` (media, power, power_plan, urls, monitor), media/audio `values`,
 and `power` (installed plans, active plan GUID, supported AC/DC modes).
-Media values require media permission; titles still obey Windows privacy
-settings. Power data requires power_plan permission. Disabling the Windows
-module makes all permissions false.
+Media values require media permission and installation controls. Titles also
+require Windows track sharing. Each saved sensor route applies to its copy in
+`controls.values`. Without a saved route, the player can receive a value on
+Local without a separate sensor entity. For the eight playback actions, only
+an explicit `true` in the matching `win_media_can_*` flag enables the feature.
+Power data requires power_plan permission. Disabling the Windows module makes
+all permissions false.
 
 Actions: volume (0..1), volume_up/down (5 percentage points), mute (boolean),
 play/pause/stop/next/previous, seek (seconds), shuffle (boolean), repeat

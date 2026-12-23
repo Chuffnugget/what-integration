@@ -34,6 +34,27 @@ async def request(bridge, op, **params):
     return next(frame for frame in reversed(bridge.ws.frames) if frame.get("id") == identifier)
 
 
+async def test_registry_without_state_is_distinct_from_unavailable(flow_hass, paired_entry):
+    sensor = er.async_get(flow_hass).async_get_or_create("sensor", "example", "printer")
+    flow_hass.config_entries.async_update_entry(paired_entry, options={VIEW: [sensor.id], VIEW_ALL: False})
+    bridge = DesktopBridge(flow_hass, paired_entry, Socket())
+    binding = {"entity_id": sensor.entity_id}
+    try:
+        reply = await request(bridge, "subscribe", bindings=[binding])
+        row, = reply["rows"]
+        assert row["domain"] == "sensor" and row["state_present"] is False and not row["available"]
+        flow_hass.states.async_set(sensor.entity_id, "unavailable")
+        present = bridge.catalog.row(binding)
+        assert present["state"] == "unavailable" and "state_present" not in present
+        flow_hass.states.async_remove(sensor.entity_id)
+        assert bridge._check_row(present)["state_present"] is False
+        flow_hass.config_entries.async_update_entry(paired_entry, options={VIEW: [], VIEW_ALL: False})
+        blocked = bridge._safe_row(binding)
+        assert "domain" not in blocked and "state_present" not in blocked
+    finally:
+        await bridge.close()
+
+
 async def test_display_layout_only_shares_safe_geometry(flow_hass, paired_entry):
     hass = flow_hass
     registry = er.async_get(hass)
@@ -176,6 +197,120 @@ async def test_continuous_search_reuses_only_order_and_observes_changes(flow_has
             revoked = await page(75)
             assert revoked["total"] == 4 and revoked["rows"] == []
             assert scans.call_count == 6
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.parametrize("offset", [0, 25])
+@pytest.mark.parametrize("dropped", [1, 25])
+async def test_continuous_search_does_not_end_early_on_stale_batch(flow_hass, paired_entry, offset, dropped):
+    hass = flow_hass
+    registry = er.async_get(hass)
+    sensors = [registry.async_get_or_create("sensor", "example", f"moving_{n:03d}",
+                                           suggested_object_id=f"moving_{n:03d}") for n in range(60)]
+    for sensor in sensors:
+        hass.states.async_set(sensor.entity_id, "1")
+    hass.config_entries.async_update_entry(paired_entry, options={VIEW: [s.id for s in sensors], VIEW_ALL: False})
+    bridge = DesktopBridge(hass, paired_entry, Socket())
+    ready = asyncio.Event()
+    send = bridge._send
+    params = {"kind": "all", "continuous": True, "limit": 25, "offset": offset}
+
+    async def pause(message, **kwargs):
+        assert len(message["rows"]) == 25
+        ready.set()
+        await send(message, **kwargs)
+
+    try:
+        if offset:
+            assert (await request(bridge, "search", continuous=True, kind="all"))["total"] == 60
+        with patch.object(bridge, "_send", side_effect=pause):
+            async with bridge.send_lock:
+                pending = asyncio.create_task(request(bridge, "search", **params))
+                await asyncio.wait_for(ready.wait(), 2)
+                for sensor in sensors[offset:offset + dropped]:
+                    registry.async_update_entity(sensor.entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+            result = await pending
+        # The existing picker retries busy at the same offset. An empty success
+        # would be interpreted as the end, hiding the remaining shared devices.
+        assert not result["ok"] and result["code"] == "busy" and "rows" not in result
+        page = await request(bridge, "search", **params)
+        assert page["ok"] and page["total"] == 60 - dropped
+        assert [r["entity_id"] for r in page["rows"]] == [
+            sensor.entity_id for sensor in sensors[offset + dropped:offset + dropped + 25]
+        ]
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.parametrize("change", ["disable", "rename"])
+async def test_continuous_search_rebuilds_stale_batch_during_scan(flow_hass, paired_entry, change):
+    hass = flow_hass
+    registry = er.async_get(hass)
+    sensors = [registry.async_get_or_create("sensor", "example", f"scan_{n:03d}",
+                                           suggested_object_id=f"scan_{n:03d}") for n in range(70)]
+    ids = [sensor.entity_id for sensor in sensors]
+    for entity_id in ids:
+        hass.states.async_set(entity_id, "1")
+    hass.config_entries.async_update_entry(paired_entry, options={VIEW: [s.id for s in sensors], VIEW_ALL: False})
+    bridge = DesktopBridge(hass, paired_entry, Socket())
+    params = {"kind": "all", "continuous": True, "limit": 25}
+    row = bridge.catalog.row
+    changed = False
+
+    def update_registry():
+        nonlocal changed
+        changed = True
+        if change == "disable":
+            registry.async_update_entity(ids[0], disabled_by=er.RegistryEntryDisabler.USER)
+        else:
+            registry.async_update_entity(ids[0], name="ZZZ")
+
+    def lookup(binding, **kwargs):
+        result = row(binding, **kwargs)
+        if binding["entity_id"] == ids[0] and kwargs.get("metadata_only") and not changed:
+            # The catalog yields to HA after the 64th metadata lookup.
+            asyncio.get_running_loop().call_soon(update_registry)
+        return result
+
+    try:
+        with patch.object(bridge.catalog, "_candidate_ids", return_value=ids), \
+                patch.object(bridge.catalog, "row", side_effect=lookup):
+            result = await request(bridge, "search", **params)
+        assert changed
+        assert not result["ok"] and result["code"] == "busy" and "rows" not in result
+        page = await request(bridge, "search", **params)
+        assert page["ok"] and page["total"] == (69 if change == "disable" else 70)
+        assert [r["entity_id"] for r in page["rows"]] == ids[1:26]
+    finally:
+        await bridge.close()
+
+
+async def test_scroll_rebuilds_metadata_when_cached_area_disappears(flow_hass, paired_entry):
+    hass = flow_hass
+    await ar.async_load(hass)
+    room = ar.async_get(hass).async_create("Workshop")
+    registry = er.async_get(hass)
+    lamp = registry.async_get_or_create("light", "example", "area_lamp")
+    registry.async_update_entity(lamp.entity_id, area_id=room.id)
+    hass.states.async_set(lamp.entity_id, "on")
+    sensors = [f"sensor.page_{n:03d}" for n in range(30)]
+    for sensor in sensors:
+        hass.states.async_set(sensor, "12")
+    hass.config_entries.async_update_entry(paired_entry, options={VIEW: [lamp.id, *sensors], VIEW_ALL: False})
+    bridge = DesktopBridge(hass, paired_entry, Socket())
+    params = {"kind": "all", "continuous": True, "domain": "sensor"}
+    try:
+        initial = await request(bridge, "search", **params)
+        assert initial["total"] == 30 and initial["domains"] == ["light", "sensor"]
+        assert initial["areas"] == [{"id": room.id, "name": "Workshop"}]
+        # No page row changed, only an off-page source for the filter menu.
+        registry.async_update_entity(lamp.entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+        retry = await request(bridge, "search", offset=25, **params)
+        assert retry["code"] == "busy" and "Workshop" not in str(retry)
+        current = await request(bridge, "search", offset=25, **params)
+        assert current["ok"] and current["domains"] == ["sensor"] and not current["areas"]
+        assert [row["entity_id"] for row in current["rows"]] == sensors[25:]
     finally:
         await bridge.close()
 
@@ -1040,7 +1175,7 @@ async def test_scoped_discovery_control_and_rename(flow_hass, paired_entry):
     hass.config_entries.async_update_entry(paired_entry, options={VIEW_ALL: False})
     b = DesktopBridge(hass, paired_entry, Socket())
     await b.start()
-    assert b.ws.frames == [{"type": "desktop_ready", "widget_templates": True}]
+    assert b.ws.frames == [{"type": "desktop_ready", "widget_templates": True, "camera_stream": True}]
     assert (await request(b, "search"))["total"] == 0
     hass.config_entries.async_update_entry(paired_entry, options={VIEW: stable_keys(hass, [lamp.entity_id])})
     row, = (await request(b, "search", query="office", limit=1))["rows"]
@@ -1636,7 +1771,10 @@ async def test_open_page_uses_the_selected_installation_origin(flow_hass, paired
     with patch("custom_components.what.desktop_bridge.get_url", return_value="https://house.test:8123/path?private=yes") as get:
         await bridge.start()
     get.assert_called_once_with(flow_hass, prefer_external=remote)
-    assert bridge.ws.frames == [{"type": "desktop_ready", "widget_templates": True, "web_url": "https://house.test:8123"}]
+    expected = {"type": "desktop_ready", "widget_templates": True, "web_url": "https://house.test:8123"}
+    if not remote:
+        expected["camera_stream"] = True
+    assert bridge.ws.frames == [expected]
     await bridge.close()
 
 
@@ -2158,6 +2296,74 @@ def _replace_registered_entity(hass, item):
     assert other.entity_id == item.entity_id and other.id != item.id
     hass.states.async_set(other.entity_id, "off" if domain == "light" else "93")
     return other
+
+
+@pytest.mark.parametrize("op", ["action", "search", "subscribe"])
+@pytest.mark.parametrize("change", ["standby", "revoke", "restore", "restore_then_route"])
+async def test_pending_desktop_work_distinguishes_grants_from_routes(flow_hass, paired_entry, op, change):
+    from custom_components.what.coordinator import WhatCoordinator
+
+    hass = flow_hass
+    lamp = er.async_get(hass).async_get_or_create("light", "example", "kitchen")
+    hass.states.async_set(lamp.entity_id, "off")
+    options = {CONTROL: [lamp.id], VIEW_ALL: False, "preferred_transport": "api",
+               "remote_enabled": False, "mqtt_enabled": False, "direct_address_source": "manual"}
+    hass.config_entries.async_update_entry(paired_entry, options=options)
+    with patch("custom_components.what.coordinator.async_get_clientsession"):
+        coordinator = WhatCoordinator(hass, paired_entry)
+    bridge = coordinator._desktop_session(Socket())
+    binding = {"entity_id": lamp.entity_id}
+    calls = []
+
+    @callback
+    def record(call):
+        calls.append(call.data["entity_id"])
+
+    hass.services.async_register("light", "turn_on", record)
+    message = {"op": op, "id": uuid.uuid4().hex}
+    if op == "action":
+        message.update(binding=binding, action="light.turn_on")
+    elif op == "subscribe":
+        message.update(bindings=[binding])
+    else:
+        message.update(query="kitchen", kind="all", continuous=True)
+
+    started, release = asyncio.Event(), asyncio.Event()
+    refresh = bridge._refresh_scripts
+
+    async def pause(revision):
+        started.set()
+        await release.wait()
+        await refresh(revision)
+
+    try:
+        with patch.object(bridge, "_refresh_scripts", pause):
+            await bridge.submit(message)
+            await asyncio.wait_for(started.wait(), 2)
+            if change != "standby":
+                hass.config_entries.async_update_entry(paired_entry, options={**options, CONTROL: []})
+                if change != "revoke":
+                    hass.config_entries.async_update_entry(paired_entry, options=options)
+            if change in ("standby", "restore_then_route"):
+                coordinator._sync_transport_configuration({
+                    "revision": 2, "preferred": "api", "remote_enabled": True, "mqtt_enabled": False,
+                })
+                assert paired_entry.options["remote_enabled"] is True
+            release.set()
+            await hass.async_block_till_done()
+        result = next(m for m in bridge.ws.frames if m["id"] == message["id"] and m["type"] == "desktop_result")
+        if change == "standby":
+            assert result["ok"], result
+            if op == "action":
+                assert calls == [lamp.entity_id]
+            else:
+                assert any(row["entity_id"] == lamp.entity_id for row in result["rows"])
+        else:
+            assert not result["ok"] and not calls
+            assert "rows" not in result and not bridge.bindings
+    finally:
+        release.set()
+        await bridge.close()
 
 
 @pytest.mark.parametrize("binding_kind", ["name", "queued", "registry", "renamed", "unchanged", "lost_id", "gained_id"])
