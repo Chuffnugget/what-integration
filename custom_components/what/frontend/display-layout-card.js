@@ -84,6 +84,7 @@ class WhatDisplayLayoutCard extends HTMLElement {
     if(!config.entity?.startsWith("sensor."))throw Error("Select the WHAT Display arrangement sensor.");
     const entityChanged=this._config?.entity!==config.entity;
     if(entityChanged){
+      this.cancelDrag();
       this.clearRequest();
       this._incomingMonitors=undefined;
       this._metadata=undefined;
@@ -110,6 +111,8 @@ class WhatDisplayLayoutCard extends HTMLElement {
     if(state===this._state && this._base && adminDenied===this._adminDenied)return;
     this._adminDenied=adminDenied;
     this._state=state;
+    const cancelled = !!this._drag && !this.editable;
+    if (cancelled) this.cancelDrag();
     const monitors=state?.attributes.monitors || [];
     const metadata=JSON.stringify(monitors.map(m=>[m.id,m.name,m.modes]));
     const changed=!sameArrangement(monitors,this._incomingMonitors||[]) || metadata!==this._metadata;
@@ -120,13 +123,21 @@ class WhatDisplayLayoutCard extends HTMLElement {
     const settled=this.reconcileReadback();
     const status=JSON.stringify([adminDenied,state?.state,state?.attributes.control_enabled,state?.attributes.busy,state?.attributes.pending,state?.attributes.layout_editor]);
     if(!this._drag){
-      if(changed || settled)this.render();
+      if(changed || settled || cancelled)this.render();
       else if(status!==this._status)this.updateStatus();
       this._status=status;
     }
   }
   connectedCallback(){this._observer=new ResizeObserver(entries=>{const width=entries[0].contentRect.width;if(Math.abs(width-(this._observedWidth||0))<1)return;this._observedWidth=width;if(!this._drag)this.render();});this._observer.observe(this);this.armReadbackTimeout();this.render();}
-  disconnectedCallback(){this._observer?.disconnect();clearTimeout(this._readbackTimer);this._drag=null;}
+  disconnectedCallback(){this._observer?.disconnect();clearTimeout(this._readbackTimer);this.cancelDrag();}
+  cancelDrag(){
+    // Pointer capture can disappear without pointerup or pointercancel
+    // when HA detaches a card to switch tabs.
+    if (!this._drag) return;
+    this._draft = this._drag.before;
+    this._primary = this._drag.primary;
+    this._drag = null;
+  }
   get editable(){const a=this._state?.attributes;return !this._adminDenied && !!a && !["unavailable","unknown"].includes(this._state.state) && a.control_enabled===true && a.layout_editor===true && !a.pending && !this._pending;}
   get writable(){return this.editable && !this._state.attributes.busy;}
   get statusMessage(){return this._adminDenied ? this.applyReason() : this._message || this.applyReason();}
@@ -134,7 +145,7 @@ class WhatDisplayLayoutCard extends HTMLElement {
   updateDirty(){
     this._dirty = this._draft.some(m => m.enabled) && !matchesLayout(normalise(this._draft, this._primary), this._expected);
   }
-  edit(action){if(!this.editable)return;this._message="";action();this.updateDirty();this.render();}
+  edit(action){if(this._drag || !this.editable)return;this._message="";action();this.updateDirty();this.render();}
   group(id){const selected=this._draft.find(m=>m.id===id);return this._draft.filter(m=>m.enabled && m.group===selected?.group);}
   enable(id,x,y){
     const m=this._draft.find(row=>row.id===id);
@@ -151,7 +162,7 @@ class WhatDisplayLayoutCard extends HTMLElement {
   disable(id){if(this._draft.filter(m=>m.enabled).length<=1){this._message="Keep at least one display enabled.";return;}const m=this._draft.find(m=>m.id===id);m.enabled=false;if(this._primary===id)this._primary=this._draft.find(n=>n.enabled)?.id;}
   viewport(){const active=this._draft.filter(m=>m.enabled);const width=Math.max(200,this.getBoundingClientRect().width-(this.getBoundingClientRect().width<=420?30:42)),height=300;const left=Math.min(0,...active.map(m=>m.x)),top=Math.min(0,...active.map(m=>m.y));const right=Math.max(1920,...active.map(m=>m.x+m.width)),bottom=Math.max(1080,...active.map(m=>m.y+m.height));const scale=Math.min((width-64)/(right-left),(height-64)/(bottom-top),.16);return {width,height,scale,x:(width-(right-left)*scale)/2-left*scale,y:(height-(bottom-top)*scale)/2-top*scale};}
   async apply(){
-    if(!this.writable || this._conflict || !this._dirty)return;
+    if(this._drag || !this.writable || this._conflict || !this._dirty)return;
     let rows;try{rows=validate(normalise(this._draft,this._primary));}catch(error){this._message=error.message;this.render();return;}
     if(matchesLayout(rows,this._expected)){this._dirty=false;this.render();return;}
     this._requestedRows=rows;this._pending=true;this._message="Applying layout…";this.render();
@@ -235,6 +246,13 @@ class WhatDisplayLayoutCard extends HTMLElement {
   }
   render(){
     if(!this._config || this._drag)return;
+    // A resize, metadata update or keyboard edit can replace the whole
+    // shadow tree. Restore only a control focused inside this same card.
+    const active = this._renderedEntity === this._config.entity && this.shadowRoot.activeElement;
+    const key = active && ['id','rotate','inactive','field','action','place','move']
+      .find(name => active.dataset[name] !== undefined);
+    const selector = key && `[data-${key}="${CSS.escape(active.dataset[key])}"]`;
+    this._renderedEntity = this._config.entity;
     const v=this.viewport();this._view=v;const selected=this._draft.find(m=>m.id===this._selected);const inactive=this._draft.filter(m=>!m.enabled);
     const groups=[...new Set(this._draft.filter(m=>m.enabled).map(m=>m.group))].map(group=>this._draft.filter(m=>m.enabled && m.group===group));
     const neighbours=this._draft.filter(m=>m.enabled && m.group!==selected?.group);
@@ -319,22 +337,21 @@ class WhatDisplayLayoutCard extends HTMLElement {
       e.preventDefault();
       const id=this._selected=el.dataset.id;
       this.edit(()=>delta?this.move(id,...delta):rotateGroup(this._draft,id,1));
-      // edit() replaces every display in the shadow tree.
-      this.shadowRoot.querySelector(`.screen[data-id="${CSS.escape(id)}"]`)?.focus({preventScroll:true});
     });
     this.shadowRoot.querySelectorAll('[data-rotate]').forEach(el=>el.onclick=e=>{e.stopPropagation();this._selected=el.dataset.rotate;this.edit(()=>rotateGroup(this._draft,this._selected,1));});
+    if (selector) this.shadowRoot.querySelector(selector)?.focus({preventScroll:true});
   }
   move(id,x,y){for(const m of this.group(id)){m.x+=x;m.y+=y;}}
   action(action){if(action==='reload'){this.reload();return;}if(action==='apply'){this.apply();return;}this.edit(()=>{const m=this._draft.find(n=>n.id===this._selected);if(!m)return;if(action==='enable')this.enable(m.id);if(action==='disable')this.disable(m.id);if(action==='primary')this._primary=m.id;if(action==='rotate')rotateGroup(this._draft,m.id,1);if(action==='extend'){m.enabled=false;this.enable(m.id);}});}
   field(field,value){if(field==='relative'){this._relative=value;return;}if(field==='selected'){this._selected=value;this.render();return;}this.edit(()=>{const m=this._draft.find(n=>n.id===this._selected);if(field==='rotation')rotateGroup(this._draft,m.id,Number(value)-m.rotation);if(field==='resolution'){const [w,h]=value.split('x').map(Number);for(const n of this.group(m.id)){n.width=w;n.height=h;n.refresh=0;}}if(field==='refresh')m.refresh=Number(value);if(field==='duplicate'){const source=this._draft.find(n=>n.id===value);if(source){m.group=source.group;m.x=source.x;m.y=source.y;m.width=source.width;m.height=source.height;m.enabled=true;if(this._primary===m.id)this._primary=source.id;}}});}
   pointerDown(event,element){
-    if(event.button!==0)return;const id=element.dataset.id||element.dataset.inactive;this._selected=id;
+    if(this._drag||event.button!==0)return;const id=element.dataset.id||element.dataset.inactive;this._selected=id;
     if(!this.editable){this.render();return;}
     const before=copy(this._draft),primary=this._primary,m=this._draft.find(n=>n.id===id),board=this.shadowRoot.querySelector('.board'),bounds=board.getBoundingClientRect(),v=this._view;
-    this._drag={before,id,x:event.clientX,y:event.clientY,moved:false,wasInactive:!m.enabled,rotate:!!event.target.closest('[data-rotate]'),baseRotation:m.rotation,angle:Math.atan2(event.clientY-(bounds.top+v.y+(m.y+m.height/2)*v.scale),event.clientX-(bounds.left+v.x+(m.x+m.width/2)*v.scale)),bounds,v};
+    const drag=this._drag={before,id,primary,pointerId:event.pointerId,x:event.clientX,y:event.clientY,moved:false,wasInactive:!m.enabled,rotate:!!event.target.closest('[data-rotate]'),angle:Math.atan2(event.clientY-(bounds.top+v.y+(m.y+m.height/2)*v.scale),event.clientX-(bounds.left+v.x+(m.x+m.width/2)*v.scale))};
     element.setPointerCapture(event.pointerId);
     element.onpointermove=e=>{
-      const d=this._drag;if(!d)return;const dx=e.clientX-d.x,dy=e.clientY-d.y;if(!d.moved && Math.hypot(dx,dy)<5)return;d.moved=true;
+      const d=this._drag;if(d!==drag||e.pointerId!==d.pointerId)return;const dx=e.clientX-d.x,dy=e.clientY-d.y;if(!d.moved && Math.hypot(dx,dy)<5)return;d.moved=true;
       this._draft=copy(d.before);const target=this._draft.find(n=>n.id===id);
       if(d.rotate){const angle=Math.atan2(e.clientY-(bounds.top+v.y+(target.y+target.height/2)*v.scale),e.clientX-(bounds.left+v.x+(target.x+target.width/2)*v.scale));rotateGroup(this._draft,id,Math.round((angle-d.angle)/(Math.PI/2)));}
       else {if(d.wasInactive)this.enable(id,(e.clientX-bounds.left-v.x)/v.scale-target.width/2,(e.clientY-bounds.top-v.y)/v.scale-target.height/2);const position=d.wasInactive?{x:target.x,y:target.y}:snapPosition(this._draft,id,target.x+dx/v.scale,target.y+dy/v.scale,12/v.scale);const rawX=target.x+dx/v.scale,rawY=target.y+dy/v.scale;board.querySelectorAll('.guide').forEach(el=>el.remove());
@@ -343,15 +360,16 @@ class WhatDisplayLayoutCard extends HTMLElement {
       const tile=this.shadowRoot.querySelector(`.screen[data-id="${id}"]`);if(tile){const current=this._draft.find(n=>n.id===id);Object.assign(tile.style,{left:(v.x+current.x*v.scale)+'px',top:(v.y+current.y*v.scale)+'px',width:current.width*v.scale+'px',height:current.height*v.scale+'px'});}else if(d.wasInactive){let ghost=this.shadowRoot.querySelector('.ghost');if(!ghost){ghost=document.createElement('div');ghost.className='screen ghost';ghost.textContent=String(this._draft.indexOf(target)+1);board.append(ghost);}Object.assign(ghost.style,{left:(v.x+target.x*v.scale)+'px',top:(v.y+target.y*v.scale)+'px',width:target.width*v.scale+'px',height:target.height*v.scale+'px'});}
     };
     const finish=(e,cancel)=>{
-      const d=this._drag;if(!d)return;
+      const d=this._drag;if(d!==drag||e.pointerId!==d.pointerId)return;
       const inside=e.clientX>=bounds.left && e.clientX<=bounds.right && e.clientY>=bounds.top && e.clientY<=bounds.bottom;
-      if(cancel || (d.wasInactive && !inside)){this._draft=d.before;this._primary=primary;}
+      if(cancel || (d.wasInactive && !inside))this.cancelDrag();
       else if(!d.moved && d.rotate)rotateGroup(this._draft,id,1);
       this.updateDirty();this._drag=null;
       this._conflict=this._conflict || !sameArrangement(this._state?.attributes.monitors||[],this._baseMonitors);
       element.onpointermove=null;this.render();
     };
     element.onpointerup=e=>finish(e,false);element.onpointercancel=e=>finish(e,true);
+    element.onlostpointercapture=e=>finish(e,true);
   }
 }
 class WhatDisplayLayoutEditor extends HTMLElement {

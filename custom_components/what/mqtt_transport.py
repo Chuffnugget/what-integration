@@ -4,6 +4,7 @@ No discovery entities, retained commands, persisted queues, or command retries.
 """
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import json
@@ -150,25 +151,36 @@ class MqttSocket:
                 self._end()
 
     async def send_json(self, message):
-        message = dict(message)
-        message.pop("token", None)  # Pairing secret never leaves the host via the broker.
-        await self._publish(message)
+        # Snapshot the command before waiting for another writer.
+        await self._publish(dict(message))
 
     async def _publish(self, message, *, closing=False):
-        from homeassistant.components import mqtt
+        async with self.ordered_writer(closing=closing) as publish:
+            await publish(message)
 
+    @asynccontextmanager
+    async def ordered_writer(self, *, closing=False):
+        """Let Desktop check grants after waiting for commands and keepalives."""
         async with asyncio.timeout(10):
             # Keep sequence allocation and delivery ordered across keepalives,
             # Desktop state updates, and commands sharing this session.
             async with self.send_lock:
                 if self.closed and not closing:
                     raise ConnectionError("MQTT session closed")
-                self.sent += 1
-                await mqtt.async_publish(
-                    self.hass, self.base + "/in",
-                    encode(self.token, "ha", self.epoch, self.session, self.sent, message),
-                    qos=0, retain=False,
-                )
+                yield self._publish_locked
+
+    async def _publish_locked(self, message):
+        from homeassistant.components import mqtt
+
+        if "token" in message:
+            message = dict(message)
+            message.pop("token")  # Pairing secret never leaves the host via the broker.
+        self.sent += 1
+        await mqtt.async_publish(
+            self.hass, self.base + "/in",
+            encode(self.token, "ha", self.epoch, self.session, self.sent, message),
+            qos=0, retain=False,
+        )
 
     async def receive(self):
         if self.closed:

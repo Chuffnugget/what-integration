@@ -106,6 +106,47 @@ def test_other_values_unchanged(sensor, unit, kind, value):
     assert not hasattr(entity, "_attr_suggested_display_precision")
 
 
+@pytest.mark.parametrize(("kind", "unit", "value", "replacement"), [
+    ("timestamp", "", "2026-01-01T00:00:00Z", {"kind": "binary", "value": True}),
+    ("number", "%", 32, {"kind": "text", "value": "running"}),
+    ("number", "%", 32, {"unit": "W", "value": 50}),
+    ("number", "%", 32, {"available": False}),
+])
+def test_sensor_does_not_format_a_replacement_reading(sensor, kind, unit, value, replacement):
+    row = dict(source="custom", group="Fixture", name="Reading", available=True,
+               kind=kind, unit=unit, value=value)
+    coordinator = types.SimpleNamespace(readings={"reading": row})
+    entity = sensor.HardwareSensor(coordinator, "reading", row)
+    original = entity.native_value
+    coordinator.readings["reading"] = row | replacement
+    assert entity.native_value is None
+    coordinator.readings["reading"] = row
+    assert entity.native_value == original
+
+
+def test_binary_sensor_does_not_reuse_replacement_value(sensor, monkeypatch):
+    binary = types.ModuleType("homeassistant.components.binary_sensor")
+    binary.BinarySensorEntity = type("BinarySensorEntity", (), {})
+    binary.BinarySensorDeviceClass = types.SimpleNamespace(CONNECTIVITY="connectivity", PROBLEM="problem")
+    monkeypatch.setitem(sys.modules, binary.__name__, binary)
+    module_name = "what_under_test.binary_sensor"
+    monkeypatch.delitem(sys.modules, module_name, raising=False)
+    try:
+        platform = importlib.import_module(module_name)
+        row = dict(group="Fixture", name="Reading", available=True, kind="binary", value=False)
+        coordinator = types.SimpleNamespace(readings={"reading": row})
+        entity = platform.WindowsBinarySensor(coordinator, "reading", row)
+        assert entity.is_on is False
+        coordinator.readings["reading"] = row | {"kind": "number", "value": 7}
+        assert entity.is_on is None
+        coordinator.readings["reading"] = row | {"available": False}
+        assert entity.is_on is None
+        coordinator.readings["reading"] = row | {"value": True}
+        assert entity.is_on is True
+    finally:
+        sys.modules.pop(module_name, None)
+
+
 def test_display_arrangement_privacy_and_readback(sensor):
     from test_displays import DISPLAYS
     import copy

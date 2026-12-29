@@ -1,5 +1,6 @@
 """Desktop negotiation on both supported transports with the real HA state machine."""
 import asyncio
+from base64 import b64decode
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -7,12 +8,15 @@ import uuid
 
 import aiohttp
 import pytest
+from homeassistant.components.lovelace import LovelaceData
+from homeassistant.components.lovelace.const import LOVELACE_DATA
+from homeassistant.components.lovelace.dashboard import LovelaceStorage
 from homeassistant.core import callback
 
 from custom_components.what.api import DecodedMessage, WhatClient
 from custom_components.what.desktop_bridge import DesktopBridge
-from custom_components.what.desktop_catalog import DESKTOP_ACCESS, VIEW
-from custom_components.what.mqtt_transport import decode, encode
+from custom_components.what.desktop_catalog import DASHBOARD_IMPORT, DESKTOP_ACCESS, VIEW, VIEW_ALL
+from custom_components.what.mqtt_transport import MqttSocket, decode, encode
 from custom_components.what.protocol import ProtocolError
 
 pytestmark = pytest.mark.asyncio
@@ -45,6 +49,71 @@ class DesktopSocket:
 
     async def send_json(self, frame):
         self.outgoing.append(frame)
+
+
+@pytest.mark.parametrize("operation", ["ready", "search", "subscribe", "update", "unchanged"])
+async def test_mqtt_checks_grants_after_waiting_for_broker_writer(
+    flow_hass, paired_entry, operation, monkeypatch
+):
+    """Permission or subscription changes while a command holds the shared MQTT writer."""
+    import homeassistant.components
+
+    hass = flow_hass
+    hass.states.async_set("sensor.desk", "21", {"unit_of_measurement": "°C"})
+    hass.config_entries.async_update_entry(paired_entry, options={VIEW_ALL: True, DASHBOARD_IMPORT: True})
+    publish = AsyncMock()
+    monkeypatch.setattr(homeassistant.components, "mqtt", SimpleNamespace(async_publish=publish), raising=False)
+    socket = MqttSocket(hass, "paired-pc", "local-token", "boot")
+    waiting = asyncio.Event()
+
+    class NotifyLock(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                waiting.set()
+            return await super().acquire()
+
+    socket.send_lock = NotifyLock()
+    bridge = DesktopBridge(hass, paired_entry, socket, remote=True)
+    identifier = uuid.uuid4().hex
+    bindings = [{"entity_id": "sensor.desk"}]
+    try:
+        async with socket.send_lock:
+            if operation == "ready":
+                task = asyncio.create_task(bridge.start())
+            elif operation == "update":
+                bridge._subscribe(identifier, bindings)
+                bridge.initial_snapshot = ""
+                bridge.dirty.add("sensor.desk")
+                task = asyncio.create_task(bridge._flush(identifier))
+            else:
+                msg = {"op": "subscribe", "bindings": bindings} if operation == "subscribe" else {
+                    "op": "search", "kind": "numeric"
+                }
+                task = asyncio.create_task(bridge._process(identifier, msg))
+            await asyncio.wait_for(waiting.wait(), 3)
+            if operation == "update":
+                bridge._subscribe(uuid.uuid4().hex, [])
+            elif operation != "unchanged":
+                hass.config_entries.async_update_entry(paired_entry, options={VIEW: []})
+        await asyncio.wait_for(task, 3)
+        if operation == "update":
+            publish.assert_not_awaited()
+            assert socket.sent == 0
+            return
+        publish.assert_awaited_once()
+        _, frame = decode("local-token", "ha", publish.await_args.args[2])
+        if operation == "ready":
+            assert frame["type"] == "desktop_ready"
+            assert "dashboard_import" not in frame
+            assert "web_url" not in frame
+        elif operation == "unchanged":
+            assert frame["ok"] and frame["rows"][0]["state"] == "21"
+        else:
+            assert frame["ok"] is False
+            assert "rows" not in frame and "domains" not in frame
+    finally:
+        await bridge.close()
+        await socket.close(notify=False)
 
 
 @pytest.mark.parametrize("transport", ["api", "mqtt"])
@@ -88,6 +157,45 @@ async def test_negotiated_route_and_shutdown(flow_hass, paired_entry, transport,
     await client.close()
     assert bridge.closed and sock.close.await_count == 1
     assert not client.desktop_enabled and not client.desktop_active
+
+
+@pytest.mark.parametrize("transport", ["api", "mqtt"])
+async def test_import_over_selected_route(flow_hass, paired_entry, transport):
+    hass = flow_hass
+    source = LovelaceStorage(hass, {"id": "desk", "url_path": "my-desk", "title": "Desk", "require_admin": False})
+    hass.data[LOVELACE_DATA] = LovelaceData(resource_mode="storage", dashboards={"my-desk": source},
+                                            resources=None, yaml_dashboards={})
+    config = {"views": [{"title": "Status", "cards": [{"type": "markdown", "content": "x" * 200000}]}]}
+    await source.async_save(config)
+    hass.config_entries.async_update_entry(paired_entry, options={DASHBOARD_IMPORT: True, VIEW_ALL: True})
+    client = WhatClient(None, "localhost", 443, "local-token", "00"*32, "paired-pc")
+    client.desktop_factory = lambda ws: DesktopBridge(hass, paired_entry, ws, remote=transport == "mqtt")
+    sock = DesktopSocket(transport)
+    sock.push(HELLO)
+    sock.push(SNAPSHOT)
+    await client.attach(sock)
+    client.desktop_active = True
+
+    async def exchange(op, **params):
+        identifier = uuid.uuid4().hex
+        sock.push({"type": "desktop_request", "id": identifier, "op": op, **params})
+        sock.push(SNAPSHOT)
+        await client.receive_snapshot()
+        await hass.async_block_till_done()
+        return [frame for frame in sock.outgoing if frame.get("id") == identifier]
+
+    try:
+        listed, = await exchange("dashboard_list")
+        assert sock.outgoing[1]["dashboard_import"] is True
+        assert listed["data"]["dashboards"] == [{"title": "Desk", "url_path": "my-desk"}]
+        frames = await exchange("dashboard_get", url_path="my-desk")
+        assert [frame["data"]["part"] for frame in frames] == [0, 1]
+        assert json.loads(b"".join(b64decode(frame["data"]["chunk"]) for frame in frames)) == config
+        hass.config_entries.async_update_entry(paired_entry, options={VIEW_ALL: True})
+        blocked, = await exchange("dashboard_get", url_path="my-desk")
+        assert not blocked["ok"] and "data" not in blocked
+    finally:
+        await client.close()
 
 
 @pytest.mark.parametrize("transport", ["api", "mqtt"])

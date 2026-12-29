@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="#install-and-pair">
-    <img src="https://img.shields.io/badge/HACS-Custom-orange.svg" alt="HACS Custom">
+    <img src="https://img.shields.io/badge/HACS-Default-41BDF5.svg" alt="Available in HACS by default">
   </a>
   <a href="https://github.com/Chuffnugget/what-integration/releases">
     <img src="https://img.shields.io/github/downloads/Chuffnugget/what-integration/total?label=release%20downloads" alt="Release downloads">
@@ -49,7 +49,24 @@ it. Entity IDs remain stable when switching between WHAT API and MQTT.
 
 ## Install and pair
 
-Download the latest stable Windows installer for your PC:
+### Install the Home Assistant integration
+
+1. Open **HACS** in Home Assistant and search for **WHAT**.
+2. Select the **WHAT** integration and choose **Download**.
+3. Restart Home Assistant.
+
+**If WHAT doesn't appear in search**, open the **⋮** menu in the top right of
+HACS and choose **Custom repositories**. Enter
+`https://github.com/Chuffnugget/what-integration`, select **Integration** as
+the type and choose **Add**. Then search for **WHAT**, download it and
+restart Home Assistant.
+
+**Without HACS**, copy `custom_components/what` into
+`/config/custom_components/what` and restart Home Assistant.
+
+### Install the Windows app
+
+Download and run the installer for each PC you want to connect.
 
 | PC type | Installer |
 | --- | --- |
@@ -59,12 +76,7 @@ Download the latest stable Windows installer for your PC:
 These links follow stable releases only. Until the first stable release is published,
 use the [beta installers on Windows releases](https://github.com/Chuffnugget/what-windows/releases).
 
-In HACS, open **Custom repositories**, add
-`https://github.com/Chuffnugget/what-integration` with category **Integration**,
-then download WHAT and restart Home Assistant.
-
-For manual installation, copy `custom_components/what` into
-`/config/custom_components/what` and restart Home Assistant.
+### Pair your PC
 
 1. In WHAT, open **Settings > Home Assistant Installations**, configure an
    installation, then open its **Pairing** details.

@@ -186,6 +186,13 @@ Reconnect receives a full snapshot. HA detects silent servers after
 max(30, 3 × publish_seconds + 10) seconds and reconnects with exponential backoff
 up to 30 seconds. An authenticated alternate route can interrupt a stalled
 direct connection attempt. Command replies do not reset the telemetry deadline.
+
+During a planned switch, HA keeps the working connection until the replacement
+has completed activation. The normal reader handles every update after the
+activation reply, including album art queued immediately behind it. If the
+replacement closes while HA is retiring the old connection, HA marks the PC
+offline and waits for a fresh snapshot. Other paired PCs stay connected.
+
 HWiNFO freshness uses its poll timestamp; unchanged
 values are not stale. Windows freshness uses monotonic completion age, allowing
 at least 30 seconds or three collection intervals.

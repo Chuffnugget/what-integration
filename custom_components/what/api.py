@@ -127,6 +127,10 @@ class WhatClient:
         return decode_json(message.data)
 
     async def receive_snapshot(self) -> dict:
+        return await self._receive_frame()
+
+    async def _receive_frame(self, activation_id: str | None = None) -> dict:
+        """Read to the next telemetry frame or the requested activation reply."""
         deadline = time.monotonic() + self.timeout
         if self.desktop_active and self.desktop_enabled and self.desktop_bridge is None:
             bridge = self.desktop_bridge = self.desktop_factory(self.ws)
@@ -199,6 +203,8 @@ class WhatClient:
                             or type(result.get("exit_code")) is not int
                             or not 0 <= result["exit_code"] <= 4294967295):
                         raise ProtocolError("Invalid shell command result")
+                if message["id"] == activation_id:
+                    return message
                 if future is not None and not future.done():
                     future.set_result(message)
                 continue
@@ -217,34 +223,18 @@ class WhatClient:
         if not self.transport_switch or "connection_config" not in data:
             return data
         identifier = uuid.uuid4().hex
-        future = asyncio.get_running_loop().create_future()
-        self.pending[identifier] = future
-
-        async def receive():
-            nonlocal data
+        # The candidate has no other reader yet. Stop at the exact reply so
+        # cancellation cannot discard a following delta during album-art decode.
+        async with asyncio.timeout(5):
+            await self.ws.send_json({"type": "transport_activate", "id": identifier,
+                                     "revision": data["connection_config"]["revision"]})
             while True:
-                data = await self.receive_snapshot()
-
-        reader = asyncio.create_task(receive())
-        try:
-            async with asyncio.timeout(5):
-                await self.ws.send_json({"type": "transport_activate", "id": identifier,
-                                         "revision": data["connection_config"]["revision"]})
-                done, _ = await asyncio.wait((reader, future), return_when=asyncio.FIRST_COMPLETED)
-                if reader in done:
-                    reader.result()
-                result = await future
-                if not result["ok"]:
-                    raise ConnectionError(result["message"])
-            return data
-        finally:
-            reader.cancel()
-            await asyncio.gather(reader, return_exceptions=True)
-            self.pending.pop(identifier, None)
-            if not future.done():
-                future.cancel()
-            elif not future.cancelled():
-                future.exception()
+                frame = await self._receive_frame(identifier)
+                if frame["type"] == "command_result":
+                    if not frame["ok"]:
+                        raise ConnectionError(frame["message"])
+                    return data
+                data = frame
 
     async def command(self, action: str, args: dict | None = None, *, timeout: float = 12) -> dict:
         if not self.commands or self.ws is None or self.ws.closed:

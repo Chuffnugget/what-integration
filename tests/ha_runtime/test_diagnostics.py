@@ -79,6 +79,26 @@ async def test_diagnostics_before_setup(flow_hass, paired_entry):
     assert report["integration_version"]
     assert report["home_assistant_version"]
     assert PAIRING["token"] not in json.dumps(report)
+    assert report["routes_enabled"]["direct_enabled"] is True
+
+
+async def test_diagnostics_only_include_effective_desktop_access(flow_hass, paired_entry):
+    from custom_components.what.desktop_catalog import DASHBOARD_IMPORT, DESKTOP_ACCESS, VIEW, VIEW_ALL
+    from custom_components.what.diagnostics import async_get_config_entry_diagnostics
+
+    entry = SimpleNamespace(
+        state=paired_entry.state,
+        options={"direct_enabled": False, "mqtt_enabled": True, "remote_enabled": False,
+                 DESKTOP_ACCESS: "view", VIEW_ALL: False, VIEW: ["camera.private_fixture"]},
+    )
+    report = await async_get_config_entry_diagnostics(flow_hass, entry)
+    assert report["routes_enabled"] == {"direct_enabled": False, "mqtt_enabled": True, "remote_enabled": False}
+    assert report["desktop"] == {"access": "view", "view_all": False, "dashboard_import": False}
+    assert "private_fixture" not in json.dumps(report)
+    entry.options[DASHBOARD_IMPORT] = True
+    assert not (await async_get_config_entry_diagnostics(flow_hass, entry))["desktop"]["dashboard_import"]
+    entry.options[VIEW_ALL] = True
+    assert (await async_get_config_entry_diagnostics(flow_hass, entry))["desktop"]["dashboard_import"]
 
 
 async def test_diagnostics_distinguish_waiting_from_a_cached_snapshot(flow_hass, paired_entry):
@@ -121,7 +141,8 @@ async def test_diagnostics_include_modules_without_private_payloads(flow_hass, p
             "icue": {"sdk_version": secret, "status": secret, "devices": [{"name": secret}]},
             "custom": {"cloud": False, "actions": [{"command": secret}]},
             "wallpaper": {"current_wallpaper": secret},
-            "controls": {"permissions": {"media": True, "urls": False, secret: True}, "shell_enabled": False},
+            "controls": {"permissions": {"media": True, "urls": False, secret: True},
+                         "announcements_enabled": True, "shell_enabled": False},
             "app": {"cpu_percent": 1.0, "memory_bytes": 1000, "release_url": secret},
             "notifications": {"events": [{"reply": secret}]},
         },
@@ -139,6 +160,29 @@ async def test_diagnostics_include_modules_without_private_payloads(flow_hass, p
     assert report["modules"]["icue"]["versions"]["sdk_version"] is None
     assert report["modules"]["icue"]["devices_count"] == 1
     assert report["windows_permissions"] == {"media": True, "urls": False}
+    assert report["extra_permissions"] == {"announcements_enabled": True, "shell_enabled": False}
+    assert report["app_version"] == HELLO["app_version"]
+
+
+async def test_diagnostics_skip_untyped_fields_and_private_version_labels(flow_hass, paired_entry):
+    from custom_components.what.connection_health import ConnectionHealth
+    from custom_components.what.diagnostics import async_get_config_entry_diagnostics
+
+    secret = "PrivateFixture"
+    coordinator = SimpleNamespace(
+        entry=paired_entry, health=ConnectionHealth(flow_hass, paired_entry),
+        last_update_success=False, transport="local", last_snapshot_received=None,
+        hello={"app_version": "1.2.3+" + secret},
+        reading_counts={"published_entities": 0, "extra": secret}, readings={},
+        data={"license": secret, "sample_age": secret, "publish_seconds": [secret],
+              "beacn": {"app_version": "1.2.3-" + secret, "driver_version": "2.0.6.102"},
+              "app": {"logging": secret, "publishing_interval_ms": secret, "memory_bytes": 1024}},
+    )
+    paired_entry.runtime_data = coordinator
+    report = await async_get_config_entry_diagnostics(flow_hass, paired_entry)
+    assert secret not in json.dumps(report)
+    assert report["app"] == {"memory_bytes": 1024}
+    assert report["modules"]["beacn"]["versions"]["driver_version"] == "2.0.6.102"
 
 
 async def test_renamed_hwinfo_headroom_switches_to_delta_after_first_live_sample(flow_hass, paired_entry):

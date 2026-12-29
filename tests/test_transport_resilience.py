@@ -9,8 +9,55 @@ import aiohttp
 import pytest
 import test_protocol
 from test_remote import modules, make_coordinator, IdleClient
-from what_under_test.api import WhatClient
+from what_under_test.api import DecodedMessage, WhatClient
 from what_under_test.protocol import ProtocolError, decode_json
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_activation_stops_at_its_reply_before_queued_album_art(accepted):
+    async def run():
+        client = WhatClient(None, "localhost", 1, "fixture", "00" * 32, "pc-1")
+        client.deltas = client.transport_switch = True
+        first = copy.deepcopy(test_protocol.SNAPSHOT) | {
+            "sequence": 1, "connection_config": dict(test_protocol.CONNECTION_CONFIG),
+        }
+        initial = await client.stream.async_accept(first, "pc-1", True)
+        incoming = asyncio.Queue()
+
+        def delta(sequence, rows):
+            return DecodedMessage(test_protocol.SNAPSHOT | {
+                "type": "delta", "sequence": sequence, "base_sequence": sequence - 1,
+                "removed": [], "sensors": rows,
+            })
+
+        async def send(request):
+            assert request["type"] == "transport_activate"
+            incoming.put_nowait(delta(2, []))
+            incoming.put_nowait(DecodedMessage({
+                "type": "command_result", "id": request["id"], "ok": accepted, "message": "declined",
+            }))
+            # A new cover requires an async decode. Cancelling a reader after
+            # dequeue but before validation would lose the baseline for #4.
+            incoming.put_nowait(delta(3, [test_protocol.album_row()]))
+            incoming.put_nowait(delta(4, []))
+
+        client.ws = SimpleNamespace(send_json=send, receive=incoming.get)
+        async with asyncio.timeout(2):
+            if accepted:
+                activated = await client.activate_transport(initial)
+                assert activated["sequence"] == 2
+            else:
+                with pytest.raises(ConnectionError, match="declined"):
+                    await client.activate_transport(initial)
+            assert incoming.qsize() == 2
+            assert not client.pending
+            if accepted:
+                cover = await client.receive_snapshot()
+                assert cover["sequence"] == 3
+                assert cover.readings["win_media_album_art"]["value"] == test_protocol.COVER
+                assert (await client.receive_snapshot())["sequence"] == 4
+
+    asyncio.run(run())
 
 
 def test_only_activated_route_changes_restart_preference(modules):
@@ -110,6 +157,82 @@ def test_handover_preserves_completed_and_inflight_reads(modules, reject):
             assert (c.client is old) == reject and done.is_set() == reject
         finally:
             release.set()
+            await c.async_stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("connected", [False, True], ids=["reconnect", "handover"])
+@pytest.mark.parametrize("phase", ["queued", "activating", "retiring"])
+def test_closed_replacement_never_publishes_its_snapshot(modules, connected, phase):
+    _, module = modules
+
+    async def run():
+        c, _ = make_coordinator(module)
+        old = c.client = IdleClient()
+        if connected:
+            c._accept(copy.deepcopy(test_protocol.SNAPSHOT))
+        else:
+            await old.close()
+        replacement = IdleClient()
+        frame = copy.deepcopy(test_protocol.SNAPSHOT)
+        frame["sensors"][0]["value"] = 99
+        finished = asyncio.Event()
+        offer = (replacement, {}, frame, finished)
+
+        async def activate(data):
+            if phase == "activating":
+                await replacement.close()
+            return data
+
+        replacement.activate_transport = AsyncMock(side_effect=activate)
+        if phase == "queued":
+            replacement.ws = SimpleNamespace(closed=True)
+        elif phase == "retiring":
+            async def retire():
+                await replacement.close()
+                await IdleClient.close(old)
+            old.close = retire
+        if connected:
+            c._remote_queue.put_nowait(offer)
+        else:
+            c._connect_or_offer = AsyncMock(return_value=offer)
+        c._task = asyncio.create_task(c._run())
+        try:
+            async with asyncio.timeout(3):
+                while not finished.is_set() and c.client is not replacement:
+                    await asyncio.sleep(.005)
+                assert c.client is old and finished.is_set() and replacement.closed
+                assert replacement.activate_transport.await_count == (phase != "queued")
+                assert c.last_update_success is (connected and phase != "retiring")
+                assert old.closed is not c.last_update_success
+                assert c.readings.get("1_0_1", {}).get("value") != 99
+                healthy = IdleClient()
+                c._remote_queue.put_nowait((healthy, {}, copy.deepcopy(test_protocol.SNAPSHOT), asyncio.Event()))
+                while c.client is not healthy:
+                    await asyncio.sleep(.005)
+                assert c.last_update_success
+        finally:
+            await c.async_stop()
+
+    asyncio.run(run())
+
+
+def test_socket_gone_after_initial_publication_marks_pc_offline(modules):
+    _, module = modules
+
+    async def run():
+        c, _ = make_coordinator(module)
+        c.client = IdleClient()
+        c._accept(copy.deepcopy(test_protocol.SNAPSHOT))
+        await c.client.close()
+        c._task = asyncio.create_task(c._run())
+        try:
+            async with asyncio.timeout(.5):
+                while c.last_update_success:
+                    await asyncio.sleep(0)
+            assert not c._reader and c.connection_started is None
+        finally:
             await c.async_stop()
 
     asyncio.run(run())
@@ -348,6 +471,48 @@ def test_planned_handover_preserves_availability_and_clears_withheld_readings(mo
             await c.async_stop()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("reconnect", [False, True])
+@pytest.mark.parametrize("initial_binary", [False, True])
+def test_replacement_reading_moves_between_sensor_platforms(modules, reconnect, initial_binary):
+    from what_under_test.protocol import StreamState
+    from what_under_test.reading_platform import setup_readings
+
+    _, module = modules
+    c, _ = make_coordinator(module)
+    listeners, registered = [], []
+    c.async_add_listener = listeners.append
+    entry = SimpleNamespace(runtime_data=c, async_on_unload=Mock())
+    for binary in (False, True):
+        setup_readings(entry, registered.extend, lambda _, key, row: (key, row["kind"]), binary=binary)
+
+    def deliver(stream, frame):
+        c._accept(stream.accept(frame, "pc-1", True))
+        for discover in listeners:
+            discover()
+
+    # The PC may replace an SDK property while HA sees no intermediate removal.
+    key = "icue_device_6"
+    number = dict(id=key, source="icue", group="Device", name="Property", kind="number",
+                  unit="", type=0, available=True, value=1)
+    flag = number | {"kind": "binary", "value": True}
+    before, after = (flag, number) if initial_binary else (number, flag)
+    stream = StreamState()
+    snapshot = test_protocol.SNAPSHOT | {"sequence": 1}
+    deliver(stream, snapshot | {"sensors": [before]})
+    assert registered == [(key, before["kind"])]
+    if reconnect:
+        c.async_set_update_error(module.UpdateFailed("offline"))
+        deliver(StreamState(), snapshot | {"sensors": [after]})
+    else:
+        deliver(stream, snapshot | {"type": "delta", "sequence": 2, "base_sequence": 1,
+                                    "sensors": [after], "removed": []})
+    assert registered == [(key, before["kind"]), (key, after["kind"])]
+    # Disabling and re-enabling the original module must reuse the old entity.
+    deliver(StreamState(), snapshot | {"sensors": []})
+    deliver(StreamState(), snapshot | {"sensors": [before]})
+    assert len(registered) == 2
 
 
 def test_diagnostics_use_counts_without_rescanning_catalogue(modules):

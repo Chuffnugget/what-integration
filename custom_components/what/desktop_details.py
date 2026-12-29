@@ -5,12 +5,16 @@ import asyncio
 import base64
 from datetime import timedelta
 from io import BytesIO
+import json
+from statistics import median
+from typing import NamedTuple
 
 from PIL import Image, ImageOps
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
-from .desktop_controls import DesktopError, numeric
+from .desktop_catalog import DOMAIN_ATTRIBUTES
+from .desktop_controls import PUBLIC_ATTRIBUTES, DesktopError, numeric
 
 
 class SnapshotUnavailable(DesktopError):
@@ -113,47 +117,296 @@ async def _camera_preview(hass, state, prefer_stream):
     return await hass.async_add_executor_job(_image_preview, image, bridged)
 
 
-def _history_points(hass, entity_id):
+class _HistoryOptions(NamedTuple):
+    hours: float
+    limit: int
+    attribute: str
+    period: str | None
+    stats: list[str]
+    buckets: int | None
+    aggregate: str
+    state_map: frozenset[str]
+
+
+def _history_options(options, domain=""):
+    """Accept only bounded presentation settings. The binding always supplies the target."""
+    hours = options.get("hours", 1)
+    limit = options.get("sample_limit", 120)
+    period = options.get("period")
+    stats = options.get("stat_types", ["mean"])
+    attribute = options.get("attribute", "")
+    buckets = options.get("buckets")
+    aggregate = options.get("aggregate_func", "avg")
+    state_map = options.get("state_map", [])
+    if type(limit) is not int or not 2 <= limit <= 720:
+        raise DesktopError("Choose a history sample limit between 2 and 720.")
+    if period is not None:
+        if period not in ("5minute", "hour", "day", "week", "month", "year") or attribute:
+            raise DesktopError("Choose a supported statistics period for an entity state.")
+        if not isinstance(stats, list) or not 1 <= len(stats) <= 6 or any(
+            stat not in ("min", "mean", "max", "sum", "state", "change") for stat in stats
+        ):
+            raise DesktopError("Choose numeric recorder statistics.")
+    if type(hours) not in (int, float) or not 0.05 <= hours <= (8784 if period else 24):
+        raise DesktopError("Choose up to 24 hours of history or 366 days of statistics.")
+    if period == "5minute" and hours > 24 * 31:
+        raise DesktopError("Choose hourly or coarser statistics for more than 31 days.")
+    if buckets is not None and (
+        type(buckets) is not int or not 2 <= buckets <= limit or period
+        or aggregate not in ("avg", "median", "min", "max", "first", "last", "sum", "diff", "delta")
+    ):
+        raise DesktopError("Choose a valid history grouping and sample count.")
+    public = DOMAIN_ATTRIBUTES.get(domain, PUBLIC_ATTRIBUTES)
+    if not isinstance(attribute, str) or (attribute and attribute not in public):
+        raise DesktopError("Choose a public numeric attribute.")
+    if (not isinstance(state_map, list) or len(state_map) > 128
+            or any(not isinstance(v, str) or len(v) > 128 for v in state_map)
+            or (state_map and (period or buckets))):
+        raise DesktopError("Choose up to 128 short state labels for ungrouped history.")
+    return _HistoryOptions(hours, limit, attribute, period, stats, buckets, aggregate, frozenset(state_map))
+
+
+def _sample_indices(size, limit):
+    if size <= limit:
+        return None
+    return {i * (size - 1) // (limit - 1) for i in range(limit)}
+
+
+def _statistics_points(hass, entity_id, start, now, period, stats, limit):
+    from homeassistant.components.recorder.statistics import get_display_unit, get_metadata, statistics_during_period
+
+    # Recorder converts statistics to the sensor's display unit, or keeps
+    # the stored unit while the sensor is offline. Pin that choice for the
+    # duration of this query so Desktop can safely apply its own conversion.
+    metadata = get_metadata(hass, statistic_ids={entity_id})
+    if entity_id not in metadata:
+        return {"start": start.isoformat(), "end": now.isoformat(), "points": [], "period": period}
+    info = metadata[entity_id][1]
+    unit_class = info["unit_class"]
+    unit = get_display_unit(hass, entity_id, unit_class, info["unit_of_measurement"])
+    units = {unit_class: unit} if unit_class and unit else None
+    # HA aligns calendar periods itself. For shorter periods its query
+    # filters by start timestamp, so include the partial first bar too.
+    query_start = start
+    if period in ("5minute", "hour"):
+        minutes = 5 if period == "5minute" else 60
+        query_start = start.replace(minute=start.minute // minutes * minutes, second=0, microsecond=0)
+    records = statistics_during_period(hass, query_start, now, {entity_id}, period, units, set(stats))
+    rows = records.get(entity_id, [])
+    if unit:
+        # Allow for all six statistics and the escaped display unit inside
+        # the Desktop transport's 512 KiB frame limit.
+        unit = unit[:64]
+        limit = min(limit, 480_000 // (512 + len(json.dumps(unit))))
+    indices = _sample_indices(len(rows), limit)
+    points = []
+    previous_end = None
+    skipped_missing = set()
+    gap = False
+    for index, row in enumerate(rows):
+        stamp = row["start"]
+        if previous_end is not None and stamp > previous_end + 1:
+            gap = True
+        previous_end = row.get("end")
+        if indices is not None and index not in indices:
+            # A period may have a max but no mean. Decimation must not
+            # connect the missing series or interrupt its valid neighbours.
+            skipped_missing.update(stat for stat in stats if numeric(row.get(stat)) is None)
+            continue
+        point = {"time": dt_util.utc_from_timestamp(stamp).isoformat(),
+                 "stats": {stat: numeric(row.get(stat)) for stat in stats}}
+        if unit:
+            point["unit"] = unit
+        if unit_class == "temperature_delta":
+            point["temperature_delta"] = True
+        if skipped_missing:
+            missing = [stat for stat in stats if stat in skipped_missing and point["stats"][stat] is not None]
+            if missing and not gap:
+                point["break_stats"] = missing
+            skipped_missing.clear()
+        if previous_end is not None and previous_end > stamp:
+            # Calendar periods can vary in length, including across DST.
+            point["duration_ms"] = round((previous_end - stamp) * 1000)
+        point["value"] = point["stats"][stats[0]]
+        if gap:
+            point["break_before"] = True
+            gap = False
+        points.append(point)
+    return {"start": start.isoformat(), "end": now.isoformat(), "points": points, "period": period}
+
+
+def _aggregate(samples, mode):
+    if mode == "min":
+        return min(samples)
+    if mode == "max":
+        return max(samples)
+    if mode == "first":
+        return samples[0]
+    if mode == "last":
+        return samples[-1]
+    if mode == "median":
+        return median(samples)
+    if mode == "diff":
+        return samples[-1] - samples[0]
+    if mode == "delta":
+        return max(samples) - min(samples)
+    total = sum(samples)
+    return total if mode == "sum" else total / len(samples)
+
+
+def _bucket_points(values, start, now, buckets, mode, limit):
+    """Aggregate before decimation so short spikes and outages survive on dense sensors."""
+    width = (now - start).total_seconds() / buckets
+    groups = []
+    samples = []
+    last = None
+    previous = None
+    missing_since = None
+    for stamp, value, unit, delta in values:
+        key = (min(buckets - 1, max(0, int((stamp - start).total_seconds() / width))), unit, delta)
+        if samples and (key != previous or value is None):
+            groups.append((last, numeric(_aggregate(samples, mode)), previous[1], previous[2], missing_since is not None))
+            samples = []
+            missing_since = None
+        if value is None:
+            if missing_since is None:
+                missing_since = stamp
+            continue
+        previous = key
+        last = stamp
+        samples.append(value)
+    if samples:
+        groups.append((last, numeric(_aggregate(samples, mode)), previous[1], previous[2], missing_since is not None))
+    elif missing_since is not None and groups:
+        # Reserve a slot before decimation. The next valid point may arrive
+        # as a live Desktop update, outside this history response.
+        groups.append((missing_since, None, None, False, False))
+    # Unit changes or outages may split a bucket into multiple groups.
+    indices = _sample_indices(len(groups), limit)
+    gap = False
+    for index, (stamp, value, unit, delta, broken) in enumerate(groups):
+        gap |= broken or value is None
+        if indices is not None and index not in indices:
+            continue
+        if gap and value is not None:
+            yield stamp, None, None, False
+        yield stamp, value, unit, delta
+        gap = False
+
+
+def _history_values(values, entity_id, attribute, state_map):
+    text = entity_id.startswith(("text.", "input_text."))
+    for point in values:
+        # A helper may have been changed from password to plain text. Its
+        # current grant does not make old masked values or attributes public.
+        if point.state in ("unavailable", "unknown") or (text and point.attributes.get("mode") != "text"):
+            yield point.last_updated, None, None, False
+            continue
+        raw = point.attributes.get(attribute) if attribute else point.state
+        if state_map and isinstance(raw, bool) and str(raw).lower() in state_map:
+            value = str(raw).lower()
+        elif state_map and isinstance(raw, str) and raw in state_map:
+            # Only echo the exact labels requested by the chart. The same
+            # mapping is applied to live and recorded readings in Desktop.
+            value = raw
+        elif isinstance(raw, str) and raw in ("on", "off"):
+            # Graph.numeric uses the same fallback for live readings from
+            # every domain, including lights and fans. Explicit maps win.
+            value = 1 if raw == "on" else 0
+        else:
+            value = numeric(raw)
+        unit = None if attribute else point.attributes.get("unit_of_measurement")
+        delta = not attribute and point.attributes.get("device_class") == "temperature_delta"
+        yield point.last_updated, value, unit[:64] if isinstance(unit, str) else None, delta
+
+
+def _fit_raw_history(points):
+    """Keep long escaped state labels and units within one Desktop reply."""
+    if len(points) < 160 or len(json.dumps(points)) <= 480_000:
+        return points
+    # Include room for separators and a possible new break_before flag.
+    limit = 480_000 // (max(len(json.dumps(p)) for p in points) + 32)
+    indices = _sample_indices(len(points), limit)
+    kept = []
+    gap = False
+    for i, point in enumerate(points):
+        gap |= point["value"] is None or point.get("break_before", False)
+        if i in indices:
+            if gap and point["value"] is not None:
+                point["break_before"] = True
+            kept.append(point)
+            gap = False
+    return kept
+
+
+def _history_points(hass, entity_id, options=None):
     """Read the chart samples and their recorded units on the recorder worker."""
     from homeassistant.components.recorder import history
 
     now = dt_util.utcnow()
-    start = now - timedelta(hours=1)
+    hours, limit, attribute, period, stats, buckets, aggregate, state_map = options or _history_options({})
+    start = now - timedelta(hours=hours)
+    if period:
+        return _statistics_points(hass, entity_id, start, now, period, stats, limit)
     records = history.get_significant_states(
         hass, start, now, [entity_id], significant_changes_only=False, no_attributes=False,
     )
     values = records.get(entity_id, [])
+    readings = _history_values(values, entity_id, attribute, state_map)
+    if buckets:
+        readings = _bucket_points(readings, start, now, buckets, aggregate, limit)
     # Inspect skipped records too, so downsampling cannot draw a line across an outage.
-    indices = {i * (len(values) - 1) // 119 for i in range(120)} if len(values) > 120 else None
+    indices = None if buckets else _sample_indices(len(values), limit)
     points = []
     gap = False
-    for index, point in enumerate(values):
-        value = numeric(point.state)
+    due = False
+    outage = None
+    for index, (stamp, value, unit, delta) in enumerate(readings):
+        # If a raw sampling slot lands on an outage, use the next valid
+        # reading. Otherwise a sparse series can disappear entirely. Collapse
+        # missed slots so the final gap or endpoint still fits the limit.
+        if indices is not None and index in indices:
+            due = True
         if value is None:
             gap = True
-            if points and points[-1]["value"] is not None and (indices is None or index in indices):
-                points.append({"time": point.last_updated.isoformat(), "value": None})
+            if outage is None:
+                outage = stamp
+            if not buckets and indices is None and points and points[-1]["value"] is not None:
+                points.append({"time": stamp.isoformat(), "value": None})
             continue
-        if indices is not None and index not in indices:
+        outage = None
+        if indices is not None and not due:
             continue
-        sample = {"time": point.last_updated.isoformat(), "value": value}
+        due = False
+        sample = {"time": stamp.isoformat(), "value": value}
         if gap:
             sample["break_before"] = True
             gap = False
-        unit = point.attributes.get("unit_of_measurement")
-        if isinstance(unit, str) and unit:
-            sample["unit"] = unit[:64]
-        if point.attributes.get("device_class") == "temperature_delta":
+        if unit:
+            sample["unit"] = unit
+        # A grouped change is a difference, even on an absolute temperature
+        # sensor. Do not add the Fahrenheit / Kelvin offset during conversion.
+        if delta or (buckets and aggregate in ("diff", "delta") and unit in ("°C", "°F", "K")):
             sample["temperature_delta"] = True
         points.append(sample)
-    return {"start": start.isoformat(), "end": now.isoformat(), "points": points}
+    if (buckets or indices is not None) and outage is not None and points:
+        points.append({"time": outage.isoformat(), "value": None})
+    result = {"start": start.isoformat(), "end": now.isoformat(), "points": _fit_raw_history(points)}
+    if buckets:
+        result["aggregate_func"] = aggregate
+    if attribute:
+        result["attribute"] = attribute
+    return result
 
 
-async def detail(hass, entity_id, kind, prefer_stream=False):
+async def detail(hass, entity_id, kind, prefer_stream=False, history_options=None):
     if kind == "history":
         from homeassistant.components.recorder import get_instance
 
-        return await get_instance(hass).async_add_executor_job(_history_points, hass, entity_id)
+        options = _history_options(history_options or {}, entity_id.partition(".")[0])
+        if options.period and not entity_id.startswith("sensor."):
+            raise DesktopError("Choose a sensor with recorded statistics.")
+        return await get_instance(hass).async_add_executor_job(_history_points, hass, entity_id, options)
     state = hass.states.get(entity_id)
     if state is None:
         raise DesktopError("The entity is unavailable.")

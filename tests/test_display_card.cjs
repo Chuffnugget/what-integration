@@ -46,6 +46,10 @@ await page.evaluate(()=>{
 const A='a'.repeat(24),B='b'.repeat(24),C='c'.repeat(24);
 // A keyboard edit rebuilds the board. Further keystrokes belong to the same display.
 await page.locator(`.screen[data-id="${B}"]`).focus();
+// Reproduce the same synchronous redraw as a resize observer, including its
+// initial callback when the first key arrives before the next animation frame.
+await page.evaluate(() => card.render());
+assert.equal(await page.evaluate(() => card.shadowRoot.activeElement?.dataset.id),B);
 for (const [key,x,rotation] of [['ArrowRight',1930,1],['ArrowRight',1940,1],['r',1940,2]]) {
   await page.keyboard.press(key);
   assert.deepEqual(await page.evaluate(() => [
@@ -54,6 +58,11 @@ for (const [key,x,rotation] of [['ArrowRight',1930,1],['ArrowRight',1940,1],['r'
 }
 await page.keyboard.press('Tab');
 assert.equal(await page.evaluate(() => card.shadowRoot.activeElement?.dataset.rotate),B);
+await page.evaluate(()=>{fixtureMonitors[1].name='Renamed monitor';updateDisplay();});
+assert.equal(await page.evaluate(() => card.shadowRoot.activeElement?.dataset.rotate),B);
+await page.locator('[data-field="rotation"]').focus();
+await page.evaluate(()=>card.render());
+assert.equal(await page.evaluate(() => card.shadowRoot.activeElement?.dataset.field),'rotation');
 await page.evaluate(() => card.reload());
 // A refused edit and edits subsequently undone must never submit an unchanged layout.
 await page.evaluate(async () => {
@@ -95,6 +104,27 @@ await page.evaluate(()=>{fixtureMonitors[0].x=0;fixtureMonitors[0].y=0;fixtureMo
 let bounds=await page.locator(`[data-id="${B}"]`).boundingBox();await page.mouse.move(bounds.x+bounds.width/2,bounds.y+bounds.height/2);await page.mouse.down();await page.mouse.move(bounds.x+bounds.width/2,bounds.y+bounds.height/2+100,{steps:8});await page.mouse.up();
 assert.ok(await page.evaluate(()=>card._draft[1].y>0));assert.equal(await page.evaluate(()=>calls.length),1);
 await page.locator('[data-action="reload"]').click();
+// Dropping the view or losing edit access mid-drag must leave the last
+// completed edit intact. A later Apply must never include a half-finished drag.
+for (const interruption of ['disconnect','readOnly','capture']) {
+  await page.evaluate(()=>{card.edit(()=>card.move(fixtureMonitors[1].id,0,30));});
+  const rect=await page.locator(`[data-id="${B}"]`).boundingBox();
+  await page.mouse.move(rect.x+rect.width/2,rect.y+rect.height/2);
+  await page.mouse.down();
+  await page.mouse.move(rect.x+rect.width/2,rect.y+rect.height/2+80,{steps:3});
+  assert.ok(await page.evaluate(()=>card._drag?.moved && card._draft[1].y>30));
+  await page.evaluate(kind=>{
+    if(kind==='disconnect'){card.remove();document.body.append(card);}
+    if(kind==='readOnly'){fixtureHass.user={is_admin:false};card.hass=fixtureHass;}
+    if(kind==='capture'){
+      const tile=card.shadowRoot.querySelector('.screen.selected');
+      tile.releasePointerCapture(card._drag.pointerId);
+    }
+  },interruption);
+  await page.mouse.up();
+  assert.deepEqual(await page.evaluate(()=>[!!card._drag,card._draft[1].y,card._dirty]),[false,30,true],interruption);
+  await page.evaluate(()=>{fixtureHass.user={is_admin:true};card.hass=fixtureHass;card.reload();});
+}
 const chip=await page.locator(`[data-inactive="${C}"]`).boundingBox(),board=await page.locator('.board').boundingBox();await page.mouse.move(chip.x+30,chip.y+15);await page.mouse.down();await page.mouse.move(board.x+board.width-30,board.y+board.height-30,{steps:10});await page.mouse.up();assert.ok(await page.evaluate(()=>card._draft[2].enabled));
 await page.locator('[data-action="reload"]').click();
 await page.locator(`[data-id="${B}"]`).click();await page.locator('[data-field="duplicate"]').selectOption(A);await page.locator('[data-action="apply"]').click();sent=await page.evaluate(()=>calls.at(-1)[2]);assert.equal(sent.layout[0].group,sent.layout[1].group);

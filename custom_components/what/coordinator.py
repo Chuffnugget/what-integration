@@ -221,7 +221,6 @@ class WhatCoordinator(DataUpdateCoordinator[dict]):
 
         if incremental:
             self.changed_ids = data.changed_ids
-            self.added_ids = {key for key in self.changed_ids if key in readings and key not in self.readings}
             unavailable_count = self.reading_counts["unavailable_readings"] + sum(
                 unavailable(readings.get(key)) - unavailable(self.readings.get(key)) for key in self.changed_ids
             )
@@ -231,8 +230,16 @@ class WhatCoordinator(DataUpdateCoordinator[dict]):
                 key for key in readings.keys() | self.readings.keys()
                 if readings.get(key) != self.readings.get(key)
             }
-            self.added_ids = readings.keys() - self.readings.keys()
             unavailable_count = sum(unavailable(row) for row in readings.values())
+        # A replacement can keep its ID while moving between sensor and
+        # binary_sensor. Each platform already remembers its own entities.
+        self.added_ids = {
+            key for key in self.changed_ids
+            if key in readings and (
+                key not in self.readings
+                or (readings[key].get("kind") == "binary") != (self.readings[key].get("kind") == "binary")
+            )
+        }
         self.force_entity_update = not self.last_update_success
         self.readings = readings
         self.installation_connections = {row["id"]: row for row in data.get("connections", [])}
@@ -548,6 +555,32 @@ class WhatCoordinator(DataUpdateCoordinator[dict]):
             self._remote_offering = False
             await remote.close()
 
+    @staticmethod
+    def _is_open(client):
+        return client.ws is not None and not getattr(client.ws, "closed", False)
+
+    async def _activate_candidate(self, candidate, data):
+        # The reverse handler can exit after offering its socket. Check both
+        # sides of the activation await while the original route is still live.
+        if not self._is_open(candidate):
+            raise ConnectionError("Replacement closed before activation")
+        if hasattr(candidate, "activate_transport"):
+            data = await candidate.activate_transport(data)
+            if not self._is_open(candidate):
+                raise ConnectionError("Replacement closed during activation")
+        return data
+
+    async def _route_ready(self, client, route):
+        if self._is_open(client):
+            return True
+        # No previous socket remains at this point. Mark any readings offline.
+        self.health.failed(route, ConnectionError("Connection closed before the first read"))
+        if self.last_update_success:
+            await self._stream_update(
+                self.async_set_update_error, UpdateFailed("PC disconnected; waiting for reconnect"),
+            )
+        return False
+
     async def _read_active(self):
         """Own one reader and its freshness deadline for the life of this route."""
         while True:
@@ -643,6 +676,11 @@ class WhatCoordinator(DataUpdateCoordinator[dict]):
         delay = 1
         try:
             while True:
+                # Initial publication may yield while updating a large catalogue.
+                # A route closed in that interval still needs an offline update.
+                if self._reader is None and self.last_update_success:
+                    if not await self._route_ready(self.client, self.transport):
+                        await self._drop_current()
                 # Only the route adopted by this coordinator may control HA.
                 if getattr(self.client, "desktop_enabled", False) is True:
                     self.client.desktop_active = True
@@ -681,20 +719,16 @@ class WhatCoordinator(DataUpdateCoordinator[dict]):
                         remote, hello, data, finished = offered.result()
                         route = getattr(remote, "transport", "remote" if finished else "local")
                         await self._finish_pending_commands()
-                        if remote.ws is None or getattr(remote.ws, "closed", False):
-                            self.health.failed(route, ConnectionError("Replacement closed before handover"))
-                            _LOGGER.debug("WHAT %s: replacement closed before handover; keeping current route",
-                                          self.entry.unique_id)
-                            continue
                         try:
-                            if hasattr(remote, "activate_transport"):
-                                data = await remote.activate_transport(data)
+                            data = await self._activate_candidate(remote, data)
                         except TRANSPORT_ERRORS as err:
                             self.health.failed(route, err)
                             _LOGGER.debug("WHAT %s: %s replacement activation failed (%s); keeping current route",
                                           self.entry.unique_id, route, type(err).__name__)
                             continue
                         await self._drop_current()
+                        if not await self._route_ready(remote, route):
+                            continue
                         self.client, self.hello, self._remote_done = remote, hello, finished
                         offer_transferred = True
                         previous = self.transport
@@ -709,8 +743,7 @@ class WhatCoordinator(DataUpdateCoordinator[dict]):
                         try:
                             candidate, hello, data, candidate_done = await self._connect_or_offer()
                             route = getattr(candidate, "transport", "remote" if candidate_done else "local")
-                            if hasattr(candidate, "activate_transport"):
-                                data = await candidate.activate_transport(data)
+                            data = await self._activate_candidate(candidate, data)
                         except AuthenticationError as err:
                             self.health.failed(route, err)
                             self._reauth_required = True
@@ -728,6 +761,8 @@ class WhatCoordinator(DataUpdateCoordinator[dict]):
                                           self.entry.unique_id, route, type(err).__name__, delay)
                         else:
                             await self._drop_current()
+                            if not await self._route_ready(candidate, route):
+                                continue
                             self.client, self.hello, self._remote_done = candidate, hello, candidate_done
                             previous = self.transport
                             self.transport = route

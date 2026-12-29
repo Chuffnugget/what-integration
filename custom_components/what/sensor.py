@@ -98,16 +98,23 @@ class HardwareSensor(WhatEntity, SensorEntity):
                 return SensorDeviceClass.TEMPERATURE_DELTA if delta else SensorDeviceClass.TEMPERATURE
         return self._attr_device_class
 
+    def _current_reading(self):
+        # HA may also query individual properties of an unavailable entity.
+        # Never interpret a replacement's payload using the previous unit or type.
+        row = self.coordinator.readings.get(self.identifier)
+        if (not row or not row.get("available", True) or row["value"] is None
+                or row["unit"] != self._original_unit or row["kind"] != self._kind):
+            return None
+        return row
+
     @property
     def available(self):
-        row = self.coordinator.readings.get(self.identifier)
-        return bool(super().available and row and row["available"]
-                    and row["value"] is not None and row["unit"] == self._original_unit and row["kind"] == self._kind)
+        return super().available and self._current_reading() is not None
 
     @property
     def native_value(self):
-        row = self.coordinator.readings.get(self.identifier)
-        if not row or row["value"] is None:
+        row = self._current_reading()
+        if row is None:
             return None
         if self._kind == "timestamp":
             return datetime.fromisoformat(row["value"].replace("Z", "+00:00"))

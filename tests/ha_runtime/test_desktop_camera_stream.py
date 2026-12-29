@@ -225,6 +225,44 @@ async def test_stops_and_releases_bad_http_feeds(flow_hass, problem):
         assert session.return_value.get.call_args.kwargs["allow_redirects"] is False
 
 
+async def test_rtsp_busy_loop_keeps_newest_decoded_image():
+    """Hold the loop callback across a burst, then drain it before the next packet."""
+    stop = Event()
+    callbacks = []
+    delivered = []
+    loop = SimpleNamespace(call_soon_threadsafe=lambda fn, *args: callbacks.append((fn, args)))
+
+    def drain():
+        assert len(callbacks) == 1
+        callback, args = callbacks.pop()
+        callback(*args)
+
+    def packet(*numbers):
+        return SimpleNamespace(decode=lambda: [
+            SimpleNamespace(width=32, height=16, number=number) for number in numbers
+        ])
+
+    def demux(video):
+        assert video == 0
+        yield packet(1)
+        yield packet(2, 3)
+        assert not delivered
+        drain()
+        assert delivered == [3]
+        yield packet(4)
+        drain()
+        assert delivered == [3, 4]
+        yield packet(5, 6)
+
+    av = SimpleNamespace(logging=SimpleNamespace(Capture=lambda: nullcontext([])),
+                         open=Mock(return_value=nullcontext(SimpleNamespace(demux=demux))))
+    with patch.dict(sys.modules, av=av):
+        video._read_rtsp("rtsp://camera.test/video", stop, loop, lambda frame: delivered.append(frame.number), "tcp")
+    stop.set()
+    drain()
+    assert delivered == [3, 4]
+
+
 @pytest.mark.parametrize(("transport", "protocols"), [
     (None, "rtsp,tcp"), ("tcp", "rtsp,tcp"), ("udp", "rtsp,tcp,rtp,udp"),
     ("udp_multicast", "rtsp,tcp,rtp,udp"), ("http", "rtsp,tcp,http"),

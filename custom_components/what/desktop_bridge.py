@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from contextlib import asynccontextmanager
 import json
 import logging
 import re
@@ -19,7 +20,7 @@ from .desktop_catalog import ADVANCED, CONTROL, CONTROL_ALL_LIGHTS, PRESETS, Des
 from .desktop_controls import DesktopError, validate_fields
 from .desktop_details import SnapshotUnavailable, detail, group_members
 from .desktop_video import CameraPush
-from . import desktop_templates
+from . import desktop_dashboards, desktop_templates
 
 _LOGGER = logging.getLogger(__name__)
 REQUEST_ID = re.compile(r"[a-f0-9]{32}")
@@ -47,6 +48,7 @@ class DesktopBridge:
         self.registry_unlisten = None
         self.timer = None
         self.subscription_id = ""
+        self.subscription_revision = None
         self.latest_subscription = ""
         self.subscription_task = None
         self.queued_subscription = None
@@ -59,17 +61,25 @@ class DesktopBridge:
         self.recent = deque()
         self.closed = False
         self.send_lock = asyncio.Lock()
+        self._dashboard_lock = asyncio.Lock()
         self._script_options = None
         self._script_listeners = []
         self._script_revision = 0
         self._script_lock = asyncio.Lock()
 
     async def start(self):
+        async with self._writer() as send:
+            if not self.closed:
+                await send(self._ready_message())
+
+    def _ready_message(self):
         ready = {"type": "desktop_ready", "widget_templates": True}
         if not self.remote:
             ready["camera_stream"] = True
         try:
             options = self.catalog.permissions
+            if desktop_dashboards.allowed(options):
+                ready["dashboard_import"] = True
             mode = access_mode(options)
             if (view_all(options) or self.catalog.grants()[0]
                     or (mode == "selected" and options.get(CONTROL_ALL_LIGHTS) is True)
@@ -79,10 +89,11 @@ class DesktopBridge:
                     ready["web_url"] = str(url.origin())
         except (NoURLAvailableError, ValueError):
             pass
-        await self._send(ready)
+        return ready
 
     async def close(self):
         self.closed = True
+        self.queued_subscription = None
         self._clear_subscription()
         for unsubscribe in self._script_listeners:
             unsubscribe()
@@ -169,15 +180,32 @@ class DesktopBridge:
         message["total"] = max(0, min(message["shared_total"], message["total"] - dropped))
         message["rows"] = checked
 
-    async def _send(self, message, *, revision=None, detail_source=None, menu_sources=None, scroll_offset=None):
+    @asynccontextmanager
+    async def _writer(self):
+        """Take the final delivery slot before reading grants, identities or templates."""
         async with self.send_lock:
+            if getattr(type(self.ws), "ordered_writer", None) is None:
+                yield self.ws.send_json
+            else:
+                async with self.ws.ordered_writer() as send:
+                    yield send
+
+    async def _send(self, message, *, revision=None, detail_source=None, menu_sources=None,
+                    scroll_offset=None, dashboard=None):
+        async with self._writer() as send:
             if self.closed:
+                return
+            if message["type"] == "desktop_states" and self.subscription_id != message.get("id"):
                 return
             if revision is not None and self.catalog.permissions is not revision:
                 if message["type"] != "desktop_result":
                     return
                 message = {"type": "desktop_result", "id": message["id"], "ok": False,
                            "message": "Sharing changed. Request the current selection again."}
+            elif dashboard is not None and message.get("ok") and (
+                    not desktop_dashboards.allowed(self.catalog.permissions) or not dashboard.current(self.hass)):
+                message = {"type": "desktop_result", "id": message["id"], "ok": False,
+                           "message": "Dashboard sharing changed. Refresh the dashboard list."}
             elif detail_source is not None and message.get("ok"):
                 # A disabled source, changed image or new group membership can
                 # supersede the result while it waits for the socket.
@@ -219,7 +247,8 @@ class DesktopBridge:
                     message = self._retry_search(message["id"])
             elif message.get("rows"):
                 message["rows"] = [self._check_row(row) for row in message["rows"]]
-            await self.ws.send_json(message)
+            await send(message)
+            return message.get("ok")
 
     def _named_target(self, msg):
         # Imported YAML may specify only an entity name. A new device can
@@ -283,7 +312,9 @@ class DesktopBridge:
         if op == "subscribe":
             self.latest_subscription = identifier
             # Keep the newest desired watch set even when all ordinary reads are busy.
-            self.queued_subscription = (identifier, msg)
+            # A replacement can sit behind a slow snapshot. Keep the grant
+            # under which it arrived even if a different one is active later.
+            self.queued_subscription = (identifier, msg, self.catalog.permissions)
             if self.subscription_task is None or self.subscription_task.done():
                 self.subscription_task = self._track(self._apply_subscriptions())
             return
@@ -291,16 +322,16 @@ class DesktopBridge:
         # authorize a command queued under a previous grant.
         task = self._track(self._process(identifier, msg, revision=self.catalog.permissions,
                                          named_target=self._named_target(msg)))
-        if op in ("search", "detail"):
+        if op in ("search", "detail", "dashboard_list", "dashboard_get"):
             self.cancelable[identifier] = task
             task.add_done_callback(lambda done: self.cancelable.pop(identifier, None))
 
     async def _apply_subscriptions(self):
         try:
             while self.queued_subscription is not None and not self.closed:
-                identifier, msg = self.queued_subscription
+                identifier, msg, revision = self.queued_subscription
                 self.queued_subscription = None
-                await self._process(identifier, msg)
+                await self._process(identifier, msg, revision=revision)
         finally:
             self.subscription_task = None
 
@@ -309,6 +340,7 @@ class DesktopBridge:
         extra_rows = []
         detail_source = None
         menu_sources = None
+        dashboard = None
         if revision is None:
             revision = self.catalog.permissions
             named_target = self._named_target(msg)
@@ -343,6 +375,12 @@ class DesktopBridge:
                                 break
                             row_budget -= size
                     data["rows"] = next(self._chunks(data["rows"], budget=row_budget, search=True), [])
+                elif op in ("dashboard_list", "dashboard_get"):
+                    async with self._dashboard_lock:
+                        if self.catalog.permissions is not revision or not desktop_dashboards.allowed(revision):
+                            raise DesktopError("Enable View all entities and Allow dashboard imports for this PC in Home Assistant.")
+                        dashboard = await desktop_dashboards.prepare(self.hass, msg)
+                        data = {"data": dashboard.parts[0]}
                 elif op == "cancel":
                     target = msg.get("target")
                     task = self.cancelable.get(target) if isinstance(target, str) else None
@@ -352,6 +390,8 @@ class DesktopBridge:
                             task.cancel()
                     data = {}
                 elif op == "subscribe":
+                    if self.catalog.permissions is not revision:
+                        raise DesktopError("Sharing changed. Request the current selection again.")
                     if self.latest_subscription and self.latest_subscription != identifier:
                         raise DesktopError("The subscription was superseded.")
                     chunks = self._subscribe(identifier, msg.get("bindings"))
@@ -370,6 +410,11 @@ class DesktopBridge:
                     detail_source = (msg["binding"], kind, entity_id, image_state, named_target)
                     if kind == "group":
                         data = {}
+                    elif kind == "history":
+                        keys = ("hours", "sample_limit", "attribute", "period", "stat_types",
+                                "buckets", "aggregate_func", "state_map")
+                        options = {key: msg[key] for key in keys if key in msg}
+                        data = {"data": await detail(self.hass, entity_id, kind, False, options)}
                     else:
                         data = {"data": await detail(self.hass, entity_id, kind, msg.get("prefer_stream") is True)}
                 else:
@@ -396,10 +441,16 @@ class DesktopBridge:
                      "message": "Home Assistant could not complete the request. Check the entity and action settings."}
         try:
             scroll_offset = msg.get("offset", 0) if msg.get("continuous") is True else None
-            await self._send(reply, revision=revision, detail_source=detail_source, menu_sources=menu_sources,
-                             scroll_offset=scroll_offset)
+            sent = await self._send(reply, revision=revision, detail_source=detail_source, menu_sources=menu_sources,
+                                    scroll_offset=scroll_offset, dashboard=dashboard)
+            if dashboard is not None:
+                for part in dashboard.parts[1:]:
+                    if not sent:
+                        break
+                    await asyncio.sleep(0)  # Let the route reader cancel between frames.
+                    sent = await self._send({**reply, "data": part}, revision=revision, dashboard=dashboard)
             for chunk in extra_rows:
-                if not reply.get("ok") or self.subscription_id != identifier:
+                if not sent or self.subscription_id != identifier:
                     break
                 remaining_rows -= len(chunk)
                 await self._send({"type": "desktop_states", "id": identifier, "rows": chunk,
@@ -408,9 +459,12 @@ class DesktopBridge:
             _LOGGER.debug("WHAT Desktop reply could not be delivered (%s)", type(err).__name__)
         finally:
             if msg.get("op") == "subscribe" and self.initial_snapshot == identifier:
-                self.initial_snapshot = ""
-                if self.dirty or self.reindex:
-                    self._schedule()
+                if self.catalog.permissions is not revision:
+                    self._clear_subscription()
+                else:
+                    self.initial_snapshot = ""
+                    if self.dirty or self.reindex:
+                        self._schedule()
 
     @callback
     def _script_changed(self, event):
@@ -502,6 +556,7 @@ class DesktopBridge:
         self.local_entities.clear()
         self.registry_only_ids.clear()
         self.subscription_id = ""
+        self.subscription_revision = None
         self.initial_snapshot = ""
         self.next_flush = 0
         self.dirty.clear()
@@ -558,6 +613,7 @@ class DesktopBridge:
         chunks = list(self._chunks(rows))
         self._clear_subscription()
         self.subscription_id = identifier
+        self.subscription_revision = self.catalog.permissions
         # A delta that overtakes a later snapshot chunk could restore an old value.
         self.initial_snapshot = identifier
         self.bindings = cleaned
@@ -696,6 +752,11 @@ class DesktopBridge:
             if identifier != self.subscription_id:
                 return
             revision = self.catalog.permissions
+            if revision is not self.subscription_revision:
+                # Config entry reload is asynchronous. An old watch must not
+                # start streaming under permissions granted in the meantime.
+                self._clear_subscription()
+                return
             changed, self.dirty = self.dirty, set()
             if self.reindex or any(key.startswith("script.") for key in changed):
                 async with asyncio.timeout(15):

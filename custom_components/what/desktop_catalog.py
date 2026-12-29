@@ -19,6 +19,7 @@ CONTROL = "desktop_control"
 CONTROL_ALL_LIGHTS = "desktop_control_all_lights"
 PRESETS = "desktop_presets"
 ADVANCED = "desktop_advanced"
+DASHBOARD_IMPORT = "desktop_dashboard_import"
 ANY_ENTITY = frozenset(("", "all", "any", "value", "state", "entity", "indicator"))
 ACTION_FILTERS = frozenset(("button", "action", "slider", "number_control", "selector", "choice",
                             "toggle", "switch_control", "text", "date", "time", "datetime"))

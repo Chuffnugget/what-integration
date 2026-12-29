@@ -58,3 +58,9 @@ The parent device also shows connection uptime, active transport, remote-access
 permission and availability counts. Uptime resets on disconnection or integration
 reload; changing transport alone does not reset it. Remote-access permission
 shows what WHAT allows, not whether the PC is reachable over the Internet.
+
+The downloadable diagnostics report lists which direct, remote and MQTT
+routes are enabled, the effective Desktop access mode and whether Desktop
+can view all entities or import dashboards. It omits selected entity IDs and the dashboards
+themselves. After a snapshot arrives the report also shows supported Windows
+permissions, including announcements, and a summary of each module.

@@ -12,9 +12,10 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import selector
 
 from .desktop_catalog import (
-    ADVANCED, CONTROL, CONTROL_ALL_LIGHTS, DESKTOP_ACCESS, PRESETS, VIEW, VIEW_ALL,
+    ADVANCED, CONTROL, CONTROL_ALL_LIGHTS, DASHBOARD_IMPORT, DESKTOP_ACCESS, PRESETS, VIEW, VIEW_ALL,
     access_mode, current_id, stable_keys, view_all,
 )
+from .desktop_dashboards import allowed as dashboard_import_allowed
 from .entity_maintenance import EntityMaintenance
 
 
@@ -158,10 +159,12 @@ class DesktopOptionsFlow(config_entries.OptionsFlow):
     async def async_step_entities(self, user_input=None):
         options = self.config_entry.options
         if user_input is not None:
+            share_all = user_input.get(VIEW_ALL, view_all(options)) is True
             self._sharing = {
                 DESKTOP_ACCESS: user_input[DESKTOP_ACCESS],
-                VIEW_ALL: user_input.get(VIEW_ALL, view_all(options)),
+                VIEW_ALL: share_all,
                 VIEW: stable_keys(self.hass, user_input.get(VIEW, [])),
+                DASHBOARD_IMPORT: share_all and user_input.get(DASHBOARD_IMPORT) is True,
                 ADVANCED: user_input.get(ADVANCED, False),
             }
             if self._sharing[DESKTOP_ACCESS] == "selected":
@@ -172,6 +175,8 @@ class DesktopOptionsFlow(config_entries.OptionsFlow):
             vol.Required(DESKTOP_ACCESS, default=access_mode(options)): access_selector(),
             vol.Required(VIEW_ALL, default=view_all(options)): selector.BooleanSelector(),
             vol.Optional(VIEW): pick,
+            vol.Required(DASHBOARD_IMPORT, default=dashboard_import_allowed(options)):
+                selector.BooleanSelector(),
             vol.Required(ADVANCED, default=bool(options.get(ADVANCED))): selector.BooleanSelector(),
         })
         # A cleared optional selector is omitted by the frontend. A schema default

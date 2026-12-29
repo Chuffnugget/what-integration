@@ -57,6 +57,7 @@ async def test_desktop_sharing_form_reflects_existing_choice(flow_hass, paired_e
     form = await desktop_sharing_form(flow_hass, paired_entry)
     defaults = form_defaults(form)
     assert defaults["desktop_view_all"] is all_visible
+    assert defaults["desktop_dashboard_import"] is False
     assert defaults["desktop_view"] == saved.get("desktop_view", [])
     assert defaults["desktop_access"] == ("selected" if saved else "control")
     assert "desktop_control" not in defaults and "desktop_control_all_lights" not in defaults
@@ -85,7 +86,7 @@ async def test_desktop_options_can_limit_restore_and_revoke_access(flow_hass, pa
     form = await desktop_sharing_form(flow_hass, paired_entry)
     fields = form_defaults(form)
     result = await flows.async_configure(form["flow_id"], {
-        **fields, "desktop_access": "view", "desktop_view_all": True})
+        **fields, "desktop_access": "view", "desktop_view_all": True, "desktop_dashboard_import": True})
     assert result["type"] == "create_entry"
     assert paired_entry.options["desktop_access"] == "view"
     assert paired_entry.options["desktop_view_all"] is True
@@ -93,6 +94,7 @@ async def test_desktop_options_can_limit_restore_and_revoke_access(flow_hass, pa
     assert paired_entry.options["desktop_view"] == ["sensor.temperature"]
     form = await desktop_sharing_form(flow_hass, paired_entry)
     assert form_defaults(form)["desktop_access"] == "view"
+    assert form_defaults(form)["desktop_dashboard_import"] is True
     selected = await flows.async_configure(form["flow_id"], {"desktop_access": "selected", "desktop_view_all": False})
     assert form_defaults(selected)["desktop_control"] == [lamp.entity_id]
     assert form_defaults(selected)["desktop_control_all_lights"] is True
@@ -101,11 +103,13 @@ async def test_desktop_options_can_limit_restore_and_revoke_access(flow_hass, pa
     assert result["type"] == "create_entry"
     assert paired_entry.options["desktop_view_all"] is False
     assert paired_entry.options["desktop_view"] == paired_entry.options["desktop_control"] == []
+    assert paired_entry.options["desktop_dashboard_import"] is False
     assert paired_entry.options["desktop_control_all_lights"] is False
     assert paired_entry.options["desktop_advanced"] is False
     assert paired_entry.options["remote_enabled"] and paired_entry.options["mqtt_enabled"]
 
     form = await desktop_sharing_form(flow_hass, paired_entry)
+    assert form_defaults(form)["desktop_dashboard_import"] is False
     result = await flows.async_configure(form["flow_id"], {
         "desktop_access": "control", "desktop_view_all": False, "desktop_view": ["sensor.temperature"]})
     assert result["type"] == "create_entry"

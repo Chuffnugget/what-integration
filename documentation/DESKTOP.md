@@ -16,6 +16,37 @@ Scroll the entity list to load more results. If devices change while a batch
 is loading, integration 0.0.12 lets the picker retry at the same position.
 If changes continue and the picker asks you to retry, refresh the list.
 
+## Import dashboards from Home Assistant
+
+Starting with integration **0.0.15**, a paired PC can read a saved dashboard
+directly over the existing WHAT connection. Dashboard imports default to off
+for every PC, including previously paired PCs.
+
+1. In Home Assistant, open **Settings > Devices & services > WHAT > Configure > Shared entities** for the PC.
+2. Enable **View all entities** and **Allow dashboard imports**. **View only** is enough for importing.
+3. In WHAT Desktop, choose the Home Assistant installation, dashboard and views to import.
+
+Only enable this for a trusted PC. The PC receives the **whole dashboard**
+before you choose which views to keep. Review hidden views, custom cards,
+embedded links and free text for private data first. The integration blocks
+common credential fields and signed URLs. It cannot identify every secret
+inside arbitrary card text. Admin-only dashboards stay private. Importing
+grants no new device controls and leaves the source dashboard unchanged.
+Turning off sharing stops future imports. Existing copies stay on the PC.
+Starting with integration **0.0.16**, turning off **View all entities** also
+clears **Allow dashboard imports**. To share dashboards again, explicitly
+enable both settings.
+
+From integration **0.0.17**, WHAT checks that both settings were explicitly
+saved. The default for browsing entities in older pairings never enables
+dashboard transfer on its own. When a dashboard contains a private header,
+cookie or signed URL, remove it before importing or copy only the safe cards.
+
+Use a saved dashboard with configured views or a standalone YAML dashboard
+up to 2 MiB. Generated dashboards, strategy-only layouts and YAML files that
+need `!secret`, `!env_var` or `!include` are unsupported. For these dashboards,
+copy the relevant cards or views manually after checking for private data.
+
 ## Dashboard visibility
 
 Starting with integration 0.0.12, a device reporting `unavailable` can still
@@ -48,6 +79,42 @@ Weather, calendar, camera, image and to-do widgets can fetch additional details 
 
 A view-only PC can see what a device supports. Grant that PC control to enable its buttons and inputs. For actions involving other targets, configure a saved action with those targets in Home Assistant.
 
+### Recorded history and statistics
+
+Integration **0.0.14** and Windows **0.0.2-beta.36** support multiple series
+in one Desktop graph. Choose the main entity, then add other readings from
+the same installation. Each series requires its own view permission.
+Home Assistant rechecks that permission and the entity identity when the
+recorder finishes. Changing a graph never grants access to a new entity.
+
+Raw histories cover up to 24 hours. A graph can request the state or a
+public numeric attribute. For longer windows, the graph uses available
+recorder statistics for a sensor, up to 366 days. Five-minute statistics
+are limited to 31 days. The default request from older Desktop versions
+still returns an hour of history with up to 120 points. Each request is
+limited to 720 points. A maximum or minimum over a time bucket considers
+the original readings before downsampling. If the history ends during
+an outage, the next live reading starts a new line.
+
+Graphs show `on` as 1 and `off` as 0 for both live and recorded readings,
+including lights and fans. An explicit `state_map` takes precedence.
+For raw history, a graph with a `state_map` can request up to 128 exact
+state labels of up to 128 characters each. The desktop uses the same
+mapping for live and recorded readings. Unmatched nonnumeric text stays
+in Home Assistant. Long labels can reduce the number of returned points.
+
+Integration **0.0.14** keeps masked historical text out of graphs even
+after a helper changes mode. It also marks temperature ranges and changes
+as differences so conversions use the correct scale. Statistics include
+the unit Recorder used, even when the current sensor is offline. Bars
+retain their recorded start and duration, including a partial first bar
+and days with clock changes. When long histories are reduced to fit the
+chart, a missing statistic breaks only its own line.
+
+History and live updates have separate intervals. Sensors excluded from
+Recorder can still show their current values. Restart Home Assistant
+after updating the integration.
+
 ### Camera playback
 
 Integration **0.0.10** and Windows **0.0.2-beta.18** add live video over the
@@ -75,6 +142,11 @@ ends the read. A standby route can change while the current connection stays
 active. Revoking access still blocks queued frames, even when access is
 restored before delivery. Use Windows **0.0.2-beta.21** or newer for the
 matching fix when PC sensor publishing settings change.
+
+Starting with **0.0.18**, when Home Assistant is busy, the RTSP decoder keeps
+only the newest picture waiting for delivery. This helps the stream catch up
+without playing a backlog of old frames. The camera, network and decoder still
+limit the frame rate. A snapshot-only source still refreshes as snapshots.
 
 Video is silent and capped at 960 × 540. If a noisy image exceeds the
 220,000-byte limit, 0.0.12 tries a smaller image up to 720 × 405 and

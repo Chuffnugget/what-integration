@@ -201,11 +201,15 @@ def _read_rtsp(source, stop, loop, offer, transport):
     """Decode off the event loop. The HA Stream dependency keeps RTSP secrets out of argv."""
     import av  # Installed by Home Assistant's stream component.
 
-    # Never queue an unbounded number of callbacks behind a busy event loop.
-    scheduled = threading.Event()
+    # Keep draining the decoder while HA is busy. One queued callback takes
+    # the newest picture, even if a single packet yielded several pictures.
+    handoff = threading.Lock()
+    pending = None
 
-    def deliver(frame):
-        scheduled.clear()
+    def deliver():
+        nonlocal pending
+        with handoff:
+            frame, pending = pending, None
         if not stop.is_set():
             offer(frame)
 
@@ -234,9 +238,11 @@ def _read_rtsp(source, stop, loop, offer, transport):
             for image in images:
                 if stop.is_set() or image.width * image.height > _MAX_PIXELS or min(image.width, image.height) < 2:
                     return
-                if not scheduled.is_set():
-                    scheduled.set()
-                    loop.call_soon_threadsafe(deliver, image)
+                with handoff:
+                    schedule = pending is None
+                    pending = image
+                if schedule:
+                    loop.call_soon_threadsafe(deliver)
 
 
 async def camera_frames(hass, entity_id: str, fps: int) -> AsyncIterator[bytes]:

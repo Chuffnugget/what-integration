@@ -64,13 +64,14 @@ class WindowsBinarySensor(WhatEntity, BinarySensorEntity):
 
     @property
     def available(self):
-        row = self.coordinator.readings.get(self.identifier)
-        return bool(super().available and row and row["available"] and row["kind"] == "binary")
+        return super().available and self.is_on is not None
 
     @property
     def is_on(self):
         row = self.coordinator.readings.get(self.identifier)
-        return row["value"] if row else None
+        if not row or not row["available"] or row["kind"] != "binary":
+            return None
+        return row["value"]
 
 
 class WindowsSourceSensor(WhatEntity, BinarySensorEntity):

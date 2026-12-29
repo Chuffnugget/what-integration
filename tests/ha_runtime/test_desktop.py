@@ -904,6 +904,295 @@ async def test_recorder_history_rechecks_grant_during_current_outage(flow_hass, 
         await bridge.close()
 
 
+async def test_history_window_statistics_and_safe_attribute(flow_hass, paired_entry):
+    hass = flow_hass
+    entity = "sensor.graph_fixture"
+    hass.states.async_set(entity, "32", {"temperature": 21.5, "private": 998})
+    bridge = DesktopBridge(hass, paired_entry, Socket())
+    binding = {"entity_id": entity}
+    try:
+        recorder = SimpleNamespace(async_add_executor_job=hass.async_add_executor_job)
+        with patch("homeassistant.components.recorder.get_instance", return_value=recorder), \
+             patch("homeassistant.components.recorder.history.get_significant_states",
+                   return_value={entity: [hass.states.get(entity)]}) as fetch:
+            for options in ({"sample_limit": 9999}, {"hours": -2}, {"hours": True}, {"hours": 25},
+                            {"attribute": "private"}, {"period": "week", "stat_types": ["invalid"]},
+                            {"hours": 8784, "period": "5minute"}, {"buckets": 121}, {"buckets": True},
+                            {"buckets": 10, "aggregate_func": "unknown"}, {"buckets": 3, "period": "day"},
+                            {"state_map": ["on"] * 129}, {"state_map": ["x" * 129]}, {"state_map": "on"},
+                            {"state_map": [123]}, {"state_map": ["off"], "buckets": 3},
+                            {"state_map": ["off"], "period": "hour"}, {"attribute": "current_humidity"}):
+                reply = await request(bridge, "detail", binding=binding, kind="history", **options)
+                assert not reply["ok"] and "data" not in reply
+            fetch.assert_not_called()
+            reply = await request(bridge, "detail", binding=binding, kind="history", hours=6,
+                                  sample_limit=360, attribute="temperature")
+            assert reply["ok"] and reply["data"]["attribute"] == "temperature"
+            assert reply["data"]["points"][0]["value"] == 21.5
+            begin, end = fetch.call_args.args[1:3]
+            assert (end - begin).total_seconds() == 21600
+        rows = [{"start": 1700000000, "end": 1700000000 + 23 * 3600,
+                 "mean": 13, "min": 10, "max": 17, "sum": 30}]
+        with patch("homeassistant.components.recorder.get_instance", return_value=recorder), \
+             patch("homeassistant.components.recorder.statistics.get_metadata", return_value={
+                 entity: (1, {"unit_class": "temperature", "unit_of_measurement": "°C"}),
+             }) as metadata, \
+             patch("homeassistant.components.recorder.statistics.statistics_during_period",
+                   return_value={entity: rows}) as fetch_stats:
+            reply = await request(bridge, "detail", binding=binding, kind="history", hours=720,
+                                  period="day", stat_types=["mean", "min", "max"])
+            assert reply["ok"], reply
+            metadata.assert_called_once_with(hass, statistic_ids={entity})
+            assert fetch_stats.call_args.args[3] == {entity}
+            assert fetch_stats.call_args.args[5] == {"temperature": "°C"}
+            assert reply["data"]["points"][0]["unit"] == "°C"
+            assert reply["data"]["points"][0]["duration_ms"] == 23 * 3600 * 1000
+            assert reply["data"]["points"][0]["stats"] == {"mean": 13, "min": 10, "max": 17}
+            rows[:] = [{"start": 1700000000 + i * 3600, "end": 1700000000 + (i + 1) * 3600,
+                        "mean": None if i == 1 else 10, "max": 15} for i in range(3)]
+            reply = await request(bridge, "detail", binding=binding, kind="history", hours=3,
+                                  period="hour", sample_limit=2, stat_types=["mean", "max"])
+            assert reply["ok"], reply
+            points = reply["data"]["points"]
+            assert len(points) == 2
+            assert points[1]["break_stats"] == ["mean"] and "break_before" not in points[1]
+    finally:
+        await bridge.close()
+
+
+async def test_history_aggregate_preserves_peaks_gaps_and_bounds(flow_hass, paired_entry):
+    entity = "sensor.dense_cpu"
+    bridge = DesktopBridge(flow_hass, paired_entry, Socket())
+    points = []
+    for index in range(240):
+        state = "unavailable" if index in (120, 121) else "92" if index == 34 else "34"
+        flow_hass.states.async_set(entity, state, {"unit_of_measurement": "°C", "index": index})
+        points.append(flow_hass.states.get(entity))
+    try:
+        recorder = SimpleNamespace(async_add_executor_job=flow_hass.async_add_executor_job)
+        with patch("homeassistant.components.recorder.get_instance", return_value=recorder), \
+             patch("homeassistant.components.recorder.history.get_significant_states",
+                   return_value={entity: points}):
+            result = await request(bridge, "detail", binding={"entity_id": entity}, kind="history",
+                                   hours=1, buckets=30, sample_limit=120, aggregate_func="max")
+            assert result["ok"], result
+            assert result["data"]["aggregate_func"] == "max"
+            rows = result["data"]["points"]
+            assert [row["value"] for row in rows] == [92, 34]
+            assert rows[-1]["break_before"] and rows[0]["unit"] == "°C"
+    finally:
+        await bridge.close()
+
+
+async def test_history_worker_uses_recorder_statistics_units(flow_hass, paired_entry):
+    """Exercise the real recorder's unit conversion and offline fallback on temporary SQLite."""
+    from datetime import timedelta
+
+    from homeassistant.components.recorder import get_instance
+    from homeassistant.components.recorder.models import StatisticMeanType
+    from homeassistant.components.recorder.statistics import async_import_statistics
+    from homeassistant.helpers.recorder import async_initialize_recorder
+    from homeassistant.setup import async_setup_component
+    from homeassistant.util import dt as dt_util
+
+    hass = flow_hass
+    hass.config.skip_pip = True
+    async_initialize_recorder(hass)
+    assert await async_setup_component(hass, "recorder", {"recorder": {"commit_interval": 0}})
+    await hass.async_start()
+    entity = "sensor.cpu_margin"
+    binding = {"entity_id": entity}
+    bridge = DesktopBridge(hass, paired_entry, Socket())
+    try:
+        stamp = dt_util.utcnow().replace(minute=0, second=0, microsecond=0) - timedelta(hours=2)
+        hass.states.async_set(entity, "18", {"unit_of_measurement": "°F", "device_class": "temperature_delta"})
+        async_import_statistics(hass, {
+            "statistic_id": entity, "source": "recorder", "name": None,
+            "mean_type": StatisticMeanType.ARITHMETIC, "has_sum": False,
+            "unit_class": "temperature_delta", "unit_of_measurement": "°C",
+        }, [{"start": stamp, "mean": 10, "min": 9, "max": 11}])
+        await asyncio.wait_for(get_instance(hass).async_block_till_done(), 5)
+        for unit, value in (("°F", 18), ("°C", 10)):
+            # The requested window overlaps only the second half of the
+            # previous hour. Keep the bar's true start for clipping.
+            with patch("custom_components.what.desktop_details.dt_util", wraps=dt_util) as clock:
+                clock.utcnow.return_value = stamp + timedelta(hours=1, minutes=30)
+                result = await request(bridge, "detail", binding=binding, kind="history", period="hour")
+            assert result["ok"], result
+            point, = result["data"]["points"]
+            assert point["time"] == stamp.isoformat() and point["duration_ms"] == 3_600_000
+            assert result["data"]["start"] == (stamp + timedelta(minutes=30)).isoformat()
+            assert point["value"] == pytest.approx(value)
+            assert point["unit"] == unit and point["temperature_delta"] is True
+            hass.states.async_set(entity, "unavailable")
+    finally:
+        await bridge.close()
+
+
+async def test_history_state_map_matches_only_selected_labels_and_keeps_outages(flow_hass, paired_entry):
+    entity = "sensor.operating_mode"
+    bridge = DesktopBridge(flow_hass, paired_entry, Socket())
+    records = []
+    for value in ("Idle", "unmapped", "Working", "unknown", "04", "7"):
+        flow_hass.states.async_set(entity, value)
+        records.append(flow_hass.states.get(entity))
+    try:
+        recorder = SimpleNamespace(async_add_executor_job=flow_hass.async_add_executor_job)
+        with patch("homeassistant.components.recorder.get_instance", return_value=recorder), \
+             patch("homeassistant.components.recorder.history.get_significant_states", return_value={entity: records}):
+            result = await request(bridge, "detail", binding={"entity_id": entity}, kind="history",
+                                   state_map=["Idle", "Working", "unknown", "04"])
+            assert result["ok"], result
+            points = result["data"]["points"]
+            assert [p["value"] for p in points] == ["Idle", None, "Working", None, "04", 7]
+            assert points[2]["break_before"] and points[4]["break_before"]
+            assert "unmapped" not in json.dumps(result)
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.parametrize("entity", ["light.hall", "fan.office", "switch.pump"])
+async def test_history_on_off_matches_live_graph_across_domains(flow_hass, paired_entry, entity):
+    bridge = DesktopBridge(flow_hass, paired_entry, Socket())
+    records = []
+    for value in ("on", "unavailable", "off"):
+        flow_hass.states.async_set(entity, value)
+        records.append(flow_hass.states.get(entity))
+    try:
+        recorder = SimpleNamespace(async_add_executor_job=flow_hass.async_add_executor_job)
+        with patch("homeassistant.components.recorder.get_instance", return_value=recorder), \
+             patch("homeassistant.components.recorder.history.get_significant_states", return_value={entity: records}):
+            for labels, expected in (([], [1, None, 0]), (["on"], ["on", None, 0])):
+                result = await request(bridge, "detail", binding={"entity_id": entity}, kind="history",
+                                       state_map=labels)
+                assert result["ok"], result
+                points = result["data"]["points"]
+                assert [p["value"] for p in points] == expected
+                assert points[-1]["break_before"]
+    finally:
+        await bridge.close()
+
+
+async def test_history_state_map_binary_and_domain_attributes(flow_hass, paired_entry):
+    bridge = DesktopBridge(flow_hass, paired_entry, Socket())
+    records = {"switch.pump": [], "climate.hall": [], "media_player.desk": []}
+    for value in ("on", "off"):
+        flow_hass.states.async_set("switch.pump", value)
+        records["switch.pump"].append(flow_hass.states.get("switch.pump"))
+    flow_hass.states.async_set("climate.hall", "heat", {"current_humidity": 40})
+    records["climate.hall"].append(flow_hass.states.get("climate.hall"))
+    flow_hass.states.async_set("media_player.desk", "playing", {"is_volume_muted": True})
+    records["media_player.desk"].append(flow_hass.states.get("media_player.desk"))
+    try:
+        recorder = SimpleNamespace(async_add_executor_job=flow_hass.async_add_executor_job)
+        with patch("homeassistant.components.recorder.get_instance", return_value=recorder), \
+             patch("homeassistant.components.recorder.history.get_significant_states", return_value=records):
+            for labels, expected in (([], [1, 0]), (["on", "off"], ["on", "off"]), (["on"], ["on", 0])):
+                result = await request(bridge, "detail", binding={"entity_id": "switch.pump"},
+                                       kind="history", state_map=labels)
+                assert [p["value"] for p in result["data"]["points"]] == expected
+            result = await request(bridge, "detail", binding={"entity_id": "climate.hall"},
+                                   kind="history", attribute="current_humidity")
+            assert [p["value"] for p in result["data"]["points"]] == [40]
+            result = await request(bridge, "detail", binding={"entity_id": "media_player.desk"},
+                                   kind="history", attribute="is_volume_muted", state_map=["true", "false"])
+            assert [p["value"] for p in result["data"]["points"]] == ["true"]
+    finally:
+        await bridge.close()
+
+
+async def test_history_long_mapped_labels_fit_one_frame_and_keep_gaps(flow_hass, paired_entry):
+    entity = "sensor.mode"
+    label = "運" * 128
+    records = []
+    for i in range(720):
+        flow_hass.states.async_set(entity, "unavailable" if i == 1 else label, {"sequence": i})
+        records.append(flow_hass.states.get(entity))
+    bridge = DesktopBridge(flow_hass, paired_entry, Socket())
+    try:
+        recorder = SimpleNamespace(async_add_executor_job=flow_hass.async_add_executor_job)
+        with patch("homeassistant.components.recorder.get_instance", return_value=recorder), \
+             patch("homeassistant.components.recorder.history.get_significant_states", return_value={entity: records}):
+            result = await request(bridge, "detail", binding={"entity_id": entity}, kind="history",
+                                   sample_limit=720, state_map=[label])
+            assert result["ok"], result
+            assert len(json.dumps(result)) < 512 * 1024
+            points = result["data"]["points"]
+            assert 2 < len(points) < 720
+            assert points[0]["value"] == points[-1]["value"] == label
+            assert next(p for p in points[1:] if p["value"] is not None)["break_before"]
+    finally:
+        await bridge.close()
+
+
+async def test_bucket_history_keeps_a_final_outage_before_live_recovery(flow_hass, paired_entry):
+    """A new live point after the recorder reply must start a fresh line."""
+    entity = "sensor.outages"
+    records = []
+    for index, value in enumerate(("12", "unknown", "14", "unavailable", "unavailable")):
+        flow_hass.states.async_set(entity, value, {"sample": index})
+        records.append(flow_hass.states.get(entity))
+    bridge = DesktopBridge(flow_hass, paired_entry, Socket())
+    try:
+        recorder = SimpleNamespace(async_add_executor_job=flow_hass.async_add_executor_job)
+        with patch("homeassistant.components.recorder.get_instance", return_value=recorder), \
+             patch("homeassistant.components.recorder.history.get_significant_states", return_value={entity: records}):
+            for limit in (2, 3):
+                result = await request(bridge, "detail", binding={"entity_id": entity}, kind="history",
+                                       buckets=2, sample_limit=limit)
+                assert result["ok"], result
+                points = result["data"]["points"]
+                assert len(points) == limit
+                assert points[-1] == {"time": records[3].last_updated.isoformat(), "value": None}
+                if limit == 3:
+                    assert points[1]["break_before"] is True
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.parametrize("domain", ["text", "input_text"])
+async def test_history_omits_previously_masked_values(flow_hass, paired_entry, domain):
+    entity = f"{domain}.public_now"
+    bridge = DesktopBridge(flow_hass, paired_entry, Socket())
+    records = []
+    for mode, value in (("text", "1"), ("password", "4608"), (None, "7241"), ("text", "2")):
+        attributes = {"min": int(value)}
+        if mode:
+            attributes["mode"] = mode
+        flow_hass.states.async_set(entity, value, attributes)
+        records.append(flow_hass.states.get(entity))
+    try:
+        recorder = SimpleNamespace(async_add_executor_job=flow_hass.async_add_executor_job)
+        with patch("homeassistant.components.recorder.get_instance", return_value=recorder), \
+             patch("homeassistant.components.recorder.history.get_significant_states", return_value={entity: records}):
+            for options in ({}, {"attribute": "min", "buckets": 2, "aggregate_func": "max"},
+                            {"state_map": ["4608", "7241"]}):
+                reply = await request(bridge, "detail", binding={"entity_id": entity}, kind="history", **options)
+                assert reply["ok"], reply
+                points = reply["data"]["points"]
+                assert [p["value"] for p in points if p["value"] is not None] == [1, 2]
+                assert points[-1]["break_before"] is True
+    finally:
+        await bridge.close()
+
+
+async def test_history_bucketed_temperature_changes_use_relative_units(flow_hass):
+    from custom_components.what.desktop_details import _history_options, _history_points
+
+    entity = "sensor.ambient_temperature"
+    records = []
+    for value in ["68", "50"]:
+        flow_hass.states.async_set(entity, value, {"unit_of_measurement": "°F"})
+        records.append(flow_hass.states.get(entity))
+    with patch("homeassistant.components.recorder.history.get_significant_states", return_value={entity: records}):
+        for mode, value in (("diff", -18), ("delta", 18), ("avg", 59)):
+            options = _history_options({"buckets": 2, "aggregate_func": mode})
+            result = await flow_hass.async_add_executor_job(_history_points, flow_hass, entity, options)
+            point, = result["points"]
+            assert point["value"] == value
+            assert point.get("temperature_delta", False) is (mode != "avg")
+
+
 async def test_history_preserves_temperature_differences(flow_hass):
     from custom_components.what.desktop_details import _history_points
 
@@ -916,6 +1205,30 @@ async def test_history_preserves_temperature_differences(flow_hass):
     with patch("homeassistant.components.recorder.history.get_significant_states", return_value={entity_id: records}):
         result = await flow_hass.async_add_executor_job(_history_points, flow_hass, entity_id)
     assert [point.get("temperature_delta", False) for point in result["points"]] == [True, True, False]
+
+
+@pytest.mark.parametrize("states,expected", [
+    (["unknown", "7", "unavailable"], [7, None]),
+    (["unavailable", "7", "unknown", "unavailable", "12"], [7, 12]),
+    (["1", "unknown", "unknown", "7", "unavailable", "12"], [1, 7, 12]),
+    (["unknown", "unknown", "unavailable"], []),
+])
+async def test_sparse_history_keeps_readings_between_outages(flow_hass, states, expected):
+    from custom_components.what.desktop_details import _history_options, _history_points
+
+    entity = "sensor.sparse_history"
+    records = []
+    for index, state in enumerate(states):
+        flow_hass.states.async_set(entity, state, {"sequence": index})
+        records.append(flow_hass.states.get(entity))
+    options = _history_options({"sample_limit": max(2, len(expected))})
+    with patch("homeassistant.components.recorder.history.get_significant_states", return_value={entity: records}):
+        result = await flow_hass.async_add_executor_job(_history_points, flow_hass, entity, options)
+    points = result["points"]
+    assert [point["value"] for point in points] == expected
+    for point in points:
+        if point["value"] in (7, 12):
+            assert point["break_before"] is True
 
 
 async def test_history_downsampling_preserves_an_outage_between_retained_samples(flow_hass):
@@ -2296,6 +2609,69 @@ def _replace_registered_entity(hass, item):
     assert other.entity_id == item.entity_id and other.id != item.id
     hass.states.async_set(other.entity_id, "off" if domain == "light" else "93")
     return other
+
+
+async def test_queued_watch_cannot_inherit_a_new_grant(flow_hass, paired_entry):
+    """A replacement can wait behind the previous snapshot's socket write."""
+    hass = flow_hass
+    entity = "sensor.newly_shared"
+    hass.states.async_set(entity, "new reading")
+    options = {VIEW: [], VIEW_ALL: False, DESKTOP_ACCESS: "view"}
+    hass.config_entries.async_update_entry(paired_entry, options=options)
+    bridge = DesktopBridge(hass, paired_entry, Socket())
+    first, second = uuid.uuid4().hex, uuid.uuid4().hex
+    try:
+        async with bridge.send_lock:
+            await bridge.submit({"op": "subscribe", "id": first, "bindings": []})
+            await asyncio.sleep(0)
+            assert bridge.initial_snapshot == first
+            await bridge.submit({"op": "subscribe", "id": second, "bindings": [{"entity_id": entity}]})
+            assert bridge.queued_subscription is not None
+            hass.config_entries.async_update_entry(paired_entry, options={**options, VIEW: [entity]})
+        await hass.async_block_till_done()
+        result, = (row for row in bridge.ws.frames if row["id"] == second)
+        assert not result["ok"] and "rows" not in result
+        assert entity not in bridge.watched_bindings
+        await bridge.submit({"op": "subscribe", "id": uuid.uuid4().hex, "bindings": [{"entity_id": entity}]})
+        await hass.async_block_till_done()
+        assert bridge.ws.frames[-1]["rows"][0]["state"] == "new reading"
+    finally:
+        await bridge.close()
+
+
+@pytest.mark.parametrize("route_only", [False, True])
+async def test_active_watch_respects_grant_changes_before_reload(flow_hass, paired_entry, route_only):
+    from custom_components.what.coordinator import WhatCoordinator
+
+    hass = flow_hass
+    entity = "sensor.watched"
+    hass.states.async_set(entity, "first")
+    options = {VIEW: [entity], VIEW_ALL: False, DESKTOP_ACCESS: "view",
+               "preferred_transport": "api", "direct_address_source": "manual"}
+    hass.config_entries.async_update_entry(paired_entry, options=options)
+    with patch("custom_components.what.coordinator.async_get_clientsession"):
+        coordinator = WhatCoordinator(hass, paired_entry)
+    bridge = coordinator._desktop_session(Socket())
+    try:
+        response = await request(bridge, "subscribe", bindings=[{"entity_id": entity}])
+        assert response["rows"][0]["state"] == "first"
+        if not route_only:
+            hass.config_entries.async_update_entry(paired_entry, options={**options, VIEW: []})
+            hass.config_entries.async_update_entry(paired_entry, options=dict(options))
+        coordinator._sync_transport_configuration({
+            "revision": 2, "preferred": "api", "remote_enabled": True, "mqtt_enabled": False,
+        })
+        hass.states.async_set(entity, "second")
+        async with asyncio.timeout(2):
+            while len(bridge.ws.frames) == 1 and bridge.subscription_id:
+                await asyncio.sleep(.01)
+        if route_only:
+            assert bridge.ws.frames[-1]["rows"][0]["state"] == "second"
+        else:
+            assert not bridge.watched_bindings and not bridge.subscription_id and not bridge.unlisten
+            assert bridge.ws.frames == [response]
+    finally:
+        await bridge.close()
 
 
 @pytest.mark.parametrize("op", ["action", "search", "subscribe"])

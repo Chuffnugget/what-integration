@@ -424,7 +424,11 @@ def test_live_app_settings_survive_process_handoff(tmp_path):
         processes.append(first)
         try:
             async def run():
-                async with aiohttp.ClientSession() as session:
+                # The previous port is already on disk when the new process
+                # takes the lock. A TCP attempt before listen() must not consume
+                # the entire startup window. Keep the original overall deadline.
+                timeout = aiohttp.ClientTimeout(sock_connect=3)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
                     async def connect(process):
                         async with asyncio.timeout(15):
                             while True:
@@ -480,6 +484,7 @@ def test_live_app_settings_survive_process_handoff(tmp_path):
                         assert data['app']['logging'] is True
                         assert data['app']['publishing_interval_ms'] == 2500
                         assert int((profile / 'app.lock').read_text().splitlines()[0]) == second.pid
+                        assert not (profile / 'settings.yaml').exists()
                     finally:
                         await client.close()
             asyncio.run(run())

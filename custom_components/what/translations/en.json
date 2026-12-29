@@ -45,12 +45,14 @@
           "desktop_access": "WHAT Desktop access",
           "desktop_view_all": "View all entities",
           "desktop_view": "Selected entities to view",
+          "desktop_dashboard_import": "Allow dashboard imports",
           "desktop_advanced": "Allow saved actions"
         },
         "data_description": {
           "desktop_access": "Control shared entities allows supported actions on everything this PC can see, including unlocking doors and running scripts. View only disables all actions. Choose individual controls lets you select specific devices or helpers on the next screen.",
           "desktop_view_all": "Includes current entities and entities added later. Turn off to limit this PC to the entities selected below.",
           "desktop_view": "Used when View all entities is off. Entities explicitly shared for individual control are also visible while that mode is active.",
+          "desktop_dashboard_import": "Turning off View all entities also turns off dashboard imports. This PC can copy complete dashboards, including hidden views, custom cards and embedded links. Check them for private data first. Admin-only dashboards are excluded. This grants no device controls.",
           "desktop_advanced": "Allow this PC to run actions saved in WHAT, including administrative actions. View only always disables them."
         }
       },
